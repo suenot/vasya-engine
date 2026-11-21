@@ -1,6 +1,6 @@
 [package]
 name = "vasya-core"
-version = "0.1.0"
+version = "0.2.0"
 description = "Tauri-free Telegram (grammers) engine shared by the desktop app and the server"
 edition = "2021"
 
@@ -31,6 +31,7 @@ anyhow = "1.0"
 chacha20poly1305 = "0.10"
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
 rand = "0.8"
+base64 = "0.22"
 
 # DH key exchange for Telegram voice calls
 num-bigint = "0.4"

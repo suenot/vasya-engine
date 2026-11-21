@@ -210,7 +210,14 @@ pub async fn idempotency(
     req: Request,
     next: Next,
 ) -> Response {
-    if !is_mutation(req.method()) {
+    // QR URLs expire quickly, and poll responses change when Telegram accepts
+    // the login. Replaying either response from the generic cache is stale.
+    if !is_mutation(req.method())
+        || matches!(
+            path_segments(req.uri().path()).as_slice(),
+            ["telegram", "login", "qr", ..]
+        )
+    {
         return next.run(req).await;
     }
     let Some(idem_key) = req

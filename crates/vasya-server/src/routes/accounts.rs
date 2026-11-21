@@ -53,10 +53,19 @@ pub(crate) async fn logout_op(
     tracing::info!(account_id = %account_id, "Logging out");
     ctx.accounts.ensure_access(&user.0, account_id)?;
 
-    ctx.manager
-        .remove_client(account_id)
+    // A QR account may have been claimed just before session finalization.
+    // Cancel that attempt before removing the account.
+    if !ctx
+        .manager
+        .cancel_qr_login(account_id)
         .await
-        .map_err(|e| ApiError::internal(format!("Failed to logout: {e}")))?;
+        .map_err(ApiError::internal)?
+    {
+        ctx.manager
+            .remove_client(account_id)
+            .await
+            .map_err(|e| ApiError::internal(format!("Failed to logout: {e}")))?;
+    }
     ctx.accounts.release(account_id)?;
     ctx.chat_cache.write().await.remove(account_id);
     ctx.pending_logins.lock().await.remove(account_id);

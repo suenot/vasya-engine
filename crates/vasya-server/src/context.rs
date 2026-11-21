@@ -49,6 +49,8 @@ pub struct ServerContext {
     /// as the Tauri AppState fields.
     pub pending_logins: Mutex<HashMap<String, grammers_client::types::LoginToken>>,
     pub pending_passwords: Mutex<HashMap<String, grammers_client::types::PasswordToken>>,
+    /// Serializes poll, password and cancellation for each QR attempt.
+    pub qr_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Call registries shared by the update pump and the call API
     /// (`routes::calls`): the same state the desktop app keeps in AppState.
     pub active_calls: Arc<RwLock<ActiveCalls>>,

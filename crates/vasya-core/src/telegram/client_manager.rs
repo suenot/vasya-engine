@@ -2,19 +2,23 @@
 //!
 //! Manages multiple Telegram client sessions with real-time update streams.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use grammers_client::{Client, UpdatesConfiguration};
 use grammers_mtsender::{ConnectionParams, SenderPool};
+use grammers_session::defs::{PeerAuth, PeerInfo, UpdateState, UpdatesState};
 use grammers_session::storages::SqliteSession;
 use grammers_session::updates::UpdatesLike;
-use grammers_session::SessionData;
+use grammers_session::{Session, SessionData};
+use grammers_tl_types as tl;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock as StdRwLock};
-use tokio::sync::{mpsc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio::task::JoinHandle;
 
-use super::auth::UserInfo;
+use super::auth::{QrLoginCode, QrLoginStatus, UserInfo};
 use super::encrypted_session::EncryptedSession;
 use super::master_key::{KeychainKeyProvider, MasterKeyProvider};
 use super::updates;
@@ -36,6 +40,26 @@ struct AccountTasks {
     shutdown_tx: Option<updates::ShutdownTx>,
 }
 
+const QR_LOGIN_LIFETIME: Duration = Duration::from_secs(5 * 60);
+const QR_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct QrLoginAttempt {
+    api_id: i32,
+    api_hash: String,
+    code: QrLoginCode,
+    deadline: Instant,
+    updates: Option<mpsc::UnboundedReceiver<UpdatesLike>>,
+    phase: QrLoginPhase,
+}
+
+enum QrLoginPhase {
+    Pending,
+    PasswordRequired,
+    Authorized,
+    Finalized(UserInfo),
+    Cancelled,
+}
+
 /// Manager for multiple Telegram clients
 pub struct TelegramClientManager {
     clients: Arc<RwLock<HashMap<String, Arc<TelegramClientWrapper>>>>,
@@ -45,6 +69,7 @@ pub struct TelegramClientManager {
     /// Session handles retained so pending changes can be flushed to disk
     /// (the other clone lives inside the SenderPool runner).
     sessions: Arc<RwLock<HashMap<String, Arc<EncryptedSession>>>>,
+    qr_logins: RwLock<HashMap<String, Arc<Mutex<QrLoginAttempt>>>>,
     pub sessions_dir: PathBuf,
     /// API credentials behind a std RwLock for in-place updates without replacing the manager
     credentials: StdRwLock<(i32, String)>,
@@ -79,6 +104,26 @@ fn proxy_from_env() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn is_login_token_update(update: UpdatesLike) -> bool {
+    let UpdatesLike::Updates(update) = update else {
+        return false;
+    };
+    match update {
+        tl::enums::Updates::UpdateShort(update) => {
+            matches!(update.update, tl::enums::Update::LoginToken)
+        }
+        tl::enums::Updates::Combined(update) => update
+            .updates
+            .into_iter()
+            .any(|update| matches!(update, tl::enums::Update::LoginToken)),
+        tl::enums::Updates::Updates(update) => update
+            .updates
+            .into_iter()
+            .any(|update| matches!(update, tl::enums::Update::LoginToken)),
+        _ => false,
+    }
+}
+
 impl TelegramClientManager {
     /// Desktop constructor: master key in the OS keychain with a key-file
     /// fallback (unchanged historical behavior).
@@ -107,6 +152,7 @@ impl TelegramClientManager {
             tasks: Arc::new(RwLock::new(HashMap::new())),
             updates_receivers: Arc::new(RwLock::new(HashMap::new())),
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            qr_logins: RwLock::new(HashMap::new()),
             sessions_dir,
             credentials: StdRwLock::new((api_id, api_hash)),
             key_provider,
@@ -257,6 +303,416 @@ impl TelegramClientManager {
         Ok(wrapper)
     }
 
+    /// Issue a Telegram login token without asking for a phone number.
+    pub async fn start_qr_login(
+        self: &Arc<Self>,
+        account_id: String,
+        api_id: i32,
+        api_hash: String,
+    ) -> Result<QrLoginCode> {
+        anyhow::ensure!(
+            api_id > 0 && !api_hash.is_empty(),
+            "Telegram API credentials not configured"
+        );
+        anyhow::ensure!(
+            !account_id.is_empty()
+                && account_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "Invalid account ID"
+        );
+        anyhow::ensure!(
+            self.get_client(&account_id).await.is_none(),
+            "Account already exists"
+        );
+
+        std::fs::create_dir_all(&self.sessions_dir)?;
+        let pending_marker = self.sessions_dir.join(format!("{account_id}.qr-pending"));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&pending_marker)
+            .context("QR login session already exists")?;
+
+        let wrapper = match self
+            .create_client_with_api_id(account_id.clone(), String::new(), api_id)
+            .await
+        {
+            Ok(wrapper) => wrapper,
+            Err(error) => {
+                let _ = self.remove_client(&account_id).await;
+                return Err(error);
+            }
+        };
+        let code = match self
+            .export_qr_token(&account_id, &wrapper.client, api_id, &api_hash)
+            .await
+        {
+            Ok(QrLoginStatus::Pending(code)) => code,
+            Ok(_) => {
+                self.remove_client(&account_id).await?;
+                bail!("Unexpected Telegram QR login response");
+            }
+            Err(error) => {
+                self.remove_client(&account_id).await?;
+                return Err(error);
+            }
+        };
+
+        let updates = self.updates_receivers.write().await.remove(&account_id);
+        let updates = match updates {
+            Some(updates) => updates,
+            None => {
+                self.remove_client(&account_id).await?;
+                bail!("QR login updates receiver missing");
+            }
+        };
+        let attempt = Arc::new(Mutex::new(QrLoginAttempt {
+            api_id,
+            api_hash,
+            code: code.clone(),
+            deadline: Instant::now() + QR_LOGIN_LIFETIME,
+            updates: Some(updates),
+            phase: QrLoginPhase::Pending,
+        }));
+        self.qr_logins
+            .write()
+            .await
+            .insert(account_id.clone(), attempt);
+
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(QR_LOGIN_LIFETIME).await;
+            if let Err(error) = manager.expire_qr_login(&account_id).await {
+                tracing::warn!(account_id = %account_id, error = %error, "Failed to expire QR login");
+            }
+        });
+        Ok(code)
+    }
+
+    async fn export_qr_token(
+        &self,
+        account_id: &str,
+        client: &Client,
+        api_id: i32,
+        api_hash: &str,
+    ) -> Result<QrLoginStatus> {
+        let request = tl::functions::auth::ExportLoginToken {
+            api_id,
+            api_hash: api_hash.to_string(),
+            except_ids: Vec::new(),
+        };
+        let response = tokio::time::timeout(QR_RPC_TIMEOUT, client.invoke(&request))
+            .await
+            .context("Telegram QR login request timed out")?;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) if error.is("SESSION_PASSWORD_NEEDED") => {
+                return Ok(QrLoginStatus::PasswordRequired)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        match response {
+            tl::enums::auth::LoginToken::Token(token) => Ok(QrLoginStatus::Pending(QrLoginCode {
+                url: format!("tg://login?token={}", URL_SAFE_NO_PAD.encode(token.token)),
+                expires_at: token.expires,
+            })),
+            tl::enums::auth::LoginToken::MigrateTo(migration) => {
+                let imported = tokio::time::timeout(
+                    QR_RPC_TIMEOUT,
+                    client.invoke_in_dc(
+                        migration.dc_id,
+                        &tl::functions::auth::ImportLoginToken {
+                            token: migration.token,
+                        },
+                    ),
+                )
+                .await
+                .context("Telegram QR login migration timed out")?;
+                let session = self
+                    .sessions
+                    .read()
+                    .await
+                    .get(account_id)
+                    .cloned()
+                    .context("QR login session missing")?;
+                let imported = match imported {
+                    Ok(imported) => imported,
+                    Err(error) if error.is("SESSION_PASSWORD_NEEDED") => {
+                        session.set_home_dc_id(migration.dc_id);
+                        return Ok(QrLoginStatus::PasswordRequired);
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                session.set_home_dc_id(migration.dc_id);
+                match imported {
+                    tl::enums::auth::LoginToken::Success(success) => {
+                        self.complete_qr_authorization(account_id, client, success.authorization)
+                            .await?;
+                        Ok(QrLoginStatus::Authorized)
+                    }
+                    tl::enums::auth::LoginToken::Token(token) => {
+                        Ok(QrLoginStatus::Pending(QrLoginCode {
+                            url: format!(
+                                "tg://login?token={}",
+                                URL_SAFE_NO_PAD.encode(token.token)
+                            ),
+                            expires_at: token.expires,
+                        }))
+                    }
+                    tl::enums::auth::LoginToken::MigrateTo(_) => {
+                        bail!("Telegram QR login migrated twice")
+                    }
+                }
+            }
+            tl::enums::auth::LoginToken::Success(success) => {
+                self.complete_qr_authorization(account_id, client, success.authorization)
+                    .await?;
+                Ok(QrLoginStatus::Authorized)
+            }
+        }
+    }
+
+    async fn complete_qr_authorization(
+        &self,
+        account_id: &str,
+        client: &Client,
+        authorization: tl::enums::auth::Authorization,
+    ) -> Result<()> {
+        let tl::enums::auth::Authorization::Authorization(authorization) = authorization else {
+            bail!("Telegram account sign-up is required");
+        };
+        let user = grammers_client::types::User::from_raw(authorization.user);
+        let auth = match &user.raw {
+            tl::enums::User::User(user) => user.access_hash.map(PeerAuth::from_hash),
+            tl::enums::User::Empty(_) => None,
+        };
+        let session = self
+            .sessions
+            .read()
+            .await
+            .get(account_id)
+            .cloned()
+            .context("QR login session missing")?;
+        session.cache_peer(&PeerInfo::User {
+            id: user.bare_id(),
+            auth,
+            bot: Some(false),
+            is_self: Some(true),
+        });
+        // The QR lease marker still fences recovery until finalization. Flush
+        // the accepted identity first so a crash can never persist a partial account.
+        session.flush()?;
+        if let Ok(Ok(tl::enums::updates::State::State(state))) = tokio::time::timeout(
+            QR_RPC_TIMEOUT,
+            client.invoke(&tl::functions::updates::GetState {}),
+        )
+        .await
+        {
+            session.set_update_state(UpdateState::All(UpdatesState {
+                pts: state.pts,
+                qts: state.qts,
+                date: state.date,
+                seq: state.seq,
+                channels: Vec::new(),
+            }));
+        }
+        Ok(())
+    }
+
+    pub async fn poll_qr_login(&self, account_id: &str) -> Result<QrLoginStatus> {
+        let attempt = self.qr_attempt(account_id).await?;
+        let mut attempt = attempt.lock().await;
+        if attempt.deadline <= Instant::now() {
+            drop(attempt);
+            self.cancel_qr_login(account_id).await?;
+            bail!("QR login expired");
+        }
+        match &attempt.phase {
+            QrLoginPhase::Cancelled => bail!("QR login cancelled"),
+            QrLoginPhase::PasswordRequired => return Ok(QrLoginStatus::PasswordRequired),
+            QrLoginPhase::Authorized => return Ok(QrLoginStatus::Authorized),
+            QrLoginPhase::Finalized(_) => {
+                anyhow::ensure!(
+                    self.get_client(account_id).await.is_some(),
+                    "Account was removed"
+                );
+                return Ok(QrLoginStatus::Authorized);
+            }
+            QrLoginPhase::Pending => {}
+        }
+
+        let accepted = attempt.updates.as_mut().is_some_and(|updates| {
+            let mut accepted = false;
+            while let Ok(update) = updates.try_recv() {
+                accepted |= is_login_token_update(update);
+            }
+            accepted
+        });
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        if !accepted && i64::from(attempt.code.expires_at) > now + 1 {
+            return Ok(QrLoginStatus::Pending(attempt.code.clone()));
+        }
+
+        let wrapper = self
+            .get_client(account_id)
+            .await
+            .context("QR login client missing")?;
+        let next = self
+            .export_qr_token(
+                account_id,
+                &wrapper.client,
+                attempt.api_id,
+                &attempt.api_hash,
+            )
+            .await?;
+        match &next {
+            QrLoginStatus::Pending(code) => attempt.code = code.clone(),
+            QrLoginStatus::Authorized => attempt.phase = QrLoginPhase::Authorized,
+            QrLoginStatus::PasswordRequired => attempt.phase = QrLoginPhase::PasswordRequired,
+        }
+        Ok(next)
+    }
+
+    /// Returns false for an incorrect password so the same QR attempt can be retried.
+    pub async fn check_qr_password(&self, account_id: &str, password: &[u8]) -> Result<bool> {
+        let attempt = self.qr_attempt(account_id).await?;
+        let mut attempt = attempt.lock().await;
+        anyhow::ensure!(attempt.deadline > Instant::now(), "QR login expired");
+        let wrapper = self
+            .get_client(account_id)
+            .await
+            .context("QR login client missing")?;
+        match &attempt.phase {
+            QrLoginPhase::Authorized | QrLoginPhase::Finalized(_) => return Ok(true),
+            QrLoginPhase::PasswordRequired => (),
+            _ => bail!("QR login does not require a password"),
+        }
+        let parameters = tokio::time::timeout(
+            QR_RPC_TIMEOUT,
+            wrapper
+                .client
+                .invoke(&tl::functions::account::GetPassword {}),
+        )
+        .await
+        .context("Telegram password request timed out")??;
+        let token = grammers_client::types::PasswordToken::new(parameters.into());
+        match tokio::time::timeout(
+            QR_RPC_TIMEOUT,
+            wrapper.client.check_password(token, password),
+        )
+        .await
+        .context("Telegram password check timed out")?
+        {
+            Ok(_) => {
+                attempt.phase = QrLoginPhase::Authorized;
+                Ok(true)
+            }
+            Err(grammers_client::SignInError::InvalidPassword) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Persist and activate the accepted account exactly once, including across retries.
+    pub async fn finish_qr_login(
+        &self,
+        account_id: &str,
+        updates_ctx: updates::UpdatesContext,
+    ) -> Result<UserInfo> {
+        let attempt = self.qr_attempt(account_id).await?;
+        let mut attempt = attempt.lock().await;
+        anyhow::ensure!(attempt.deadline > Instant::now(), "QR login expired");
+        if let QrLoginPhase::Finalized(user) = &attempt.phase {
+            anyhow::ensure!(
+                self.get_client(account_id).await.is_some(),
+                "Account was removed"
+            );
+            return Ok(user.clone());
+        }
+        anyhow::ensure!(
+            matches!(attempt.phase, QrLoginPhase::Authorized),
+            "QR login is pending"
+        );
+
+        let wrapper = self
+            .get_client(account_id)
+            .await
+            .context("QR login client missing")?;
+        let me = tokio::time::timeout(QR_RPC_TIMEOUT, wrapper.client.get_me())
+            .await
+            .context("Telegram user info request timed out")??;
+        let user = UserInfo {
+            id: me.raw.id(),
+            first_name: me.first_name().unwrap_or("").to_string(),
+            last_name: me.last_name().map(str::to_string),
+            username: me.username().map(str::to_string),
+            phone: me
+                .phone()
+                .filter(|phone| !phone.is_empty())
+                .map(|phone| format!("+{}", phone.trim_start_matches('+')))
+                .unwrap_or_default(),
+        };
+        self.save_session(account_id).await?;
+        self.clients.write().await.insert(
+            account_id.to_string(),
+            Arc::new(TelegramClientWrapper {
+                client: wrapper.client.clone(),
+                account_id: account_id.to_string(),
+                phone: user.phone.clone(),
+                user_info: Some(user.clone()),
+                peers: wrapper.peers.clone(),
+            }),
+        );
+        std::fs::remove_file(self.sessions_dir.join(format!("{account_id}.qr-pending")))
+            .context("Failed to finalize QR login session")?;
+        if let Some(receiver) = attempt.updates.take() {
+            self.updates_receivers
+                .write()
+                .await
+                .insert(account_id.to_string(), receiver);
+            if let Err(error) = self.start_updates(account_id, updates_ctx).await {
+                tracing::error!(account_id = %account_id, error = %error, "Failed to start updates handler");
+            }
+        }
+        attempt.phase = QrLoginPhase::Finalized(user.clone());
+        Ok(user)
+    }
+
+    pub async fn cancel_qr_login(&self, account_id: &str) -> Result<bool> {
+        let attempt = match self.qr_logins.read().await.get(account_id).cloned() {
+            Some(attempt) => attempt,
+            None => return Ok(false),
+        };
+        let mut attempt = attempt.lock().await;
+        if matches!(attempt.phase, QrLoginPhase::Finalized(_)) {
+            return Ok(false);
+        }
+        if matches!(attempt.phase, QrLoginPhase::Authorized) {
+            if let Some(wrapper) = self.get_client(account_id).await {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(5), wrapper.client.sign_out()).await;
+            }
+        }
+        attempt.phase = QrLoginPhase::Cancelled;
+        self.remove_client(account_id).await?;
+        Ok(true)
+    }
+
+    async fn expire_qr_login(&self, account_id: &str) -> Result<()> {
+        self.cancel_qr_login(account_id).await?;
+        self.qr_logins.write().await.remove(account_id);
+        Ok(())
+    }
+
+    async fn qr_attempt(&self, account_id: &str) -> Result<Arc<Mutex<QrLoginAttempt>>> {
+        self.qr_logins
+            .read()
+            .await
+            .get(account_id)
+            .cloned()
+            .context("QR login session expired or invalid")
+    }
+
     /// Start the real-time updates handler for an account.
     /// Should be called after successful authentication.
     pub async fn start_updates(
@@ -358,6 +814,7 @@ impl TelegramClientManager {
         for name in [
             format!("{}.session", account_id),
             format!("{}.session.enc", account_id),
+            format!("{}.qr-pending", account_id),
         ] {
             match std::fs::remove_file(self.sessions_dir.join(name)) {
                 Ok(()) => {}
@@ -365,6 +822,7 @@ impl TelegramClientManager {
                 Err(e) => return Err(e).context("Failed to remove session file"),
             }
         }
+        self.qr_logins.write().await.remove(account_id);
         Ok(())
     }
 
@@ -413,6 +871,7 @@ impl TelegramClientManager {
             let account_id = name
                 .strip_suffix(".session.enc")
                 .or_else(|| name.strip_suffix(".session"))
+                .or_else(|| name.strip_suffix(".qr-pending"))
                 .unwrap_or_default();
             if account_id.is_empty() || account_ids.iter().any(|a| a == account_id) {
                 continue;
@@ -422,6 +881,29 @@ impl TelegramClientManager {
 
         for account_id in account_ids {
             tracing::info!(account_id = %account_id, "Loading session from disk");
+
+            // An interrupted QR login has not been attached to a user yet.
+            // Do not expose its encrypted auth key as a restored account.
+            let pending_marker = self.sessions_dir.join(format!("{account_id}.qr-pending"));
+            if pending_marker.exists() {
+                let mut cleaned = true;
+                for suffix in [".session.enc", ".session"] {
+                    match std::fs::remove_file(
+                        self.sessions_dir.join(format!("{account_id}{suffix}")),
+                    ) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            cleaned = false;
+                            tracing::warn!(account_id = %account_id, error = %error, "Could not remove interrupted QR session");
+                        }
+                    }
+                }
+                if cleaned {
+                    let _ = std::fs::remove_file(pending_marker);
+                }
+                continue;
+            }
 
             let session = match self.open_session(&account_id) {
                 Ok(session) => session,
@@ -476,7 +958,11 @@ impl TelegramClientManager {
 
 #[cfg(test)]
 mod tests {
-    use super::proxy_url_for_log;
+    use super::{is_login_token_update, proxy_url_for_log, TelegramClientManager};
+    use crate::telegram::master_key::FileKeyProvider;
+    use grammers_session::updates::UpdatesLike;
+    use grammers_tl_types as tl;
+    use std::sync::Arc;
 
     #[test]
     fn proxy_url_for_log_strips_credentials() {
@@ -492,5 +978,35 @@ mod tests {
         );
         // Malformed -> fully redacted, never echoed back.
         assert_eq!(proxy_url_for_log("not-a-url"), "***");
+    }
+
+    #[test]
+    fn detects_raw_qr_acceptance_update() {
+        let update =
+            UpdatesLike::Updates(tl::enums::Updates::UpdateShort(tl::types::UpdateShort {
+                update: tl::enums::Update::LoginToken,
+                date: 0,
+            }));
+        assert!(is_login_token_update(update));
+    }
+
+    #[tokio::test]
+    async fn startup_cleans_interrupted_qr_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = "pending-qr-account";
+        let session = dir.path().join(format!("{account}.session.enc"));
+        let marker = dir.path().join(format!("{account}.qr-pending"));
+        std::fs::write(&session, b"interrupted session").unwrap();
+        std::fs::write(&marker, b"").unwrap();
+
+        let manager = TelegramClientManager::with_key_provider(
+            dir.path().to_path_buf(),
+            1,
+            String::new(),
+            Arc::new(FileKeyProvider::new(dir.path().join("key"))),
+        );
+        assert!(manager.load_existing_sessions().await.unwrap().is_empty());
+        assert!(!session.exists());
+        assert!(!marker.exists());
     }
 }

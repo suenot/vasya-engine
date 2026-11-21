@@ -4,11 +4,14 @@
 use std::sync::Arc;
 
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::{Extension, Json};
 use grammers_client::SignInError;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use vasya_core::telegram::auth::QrLoginStatus;
 
+use crate::agent_keys::AgentIdentity;
 use crate::auth::UserId;
 use crate::context::ServerContext;
 use crate::dto::UserInfo;
@@ -87,6 +90,248 @@ pub async fn request_login_code(
 ) -> Result<Json<LoginCodeResponse>, ApiError> {
     crate::providers::ensure_enabled(&ctx, crate::channel_telegram::TELEGRAM)?;
     Ok(Json(request_login_code_op(&ctx, &user.0, req.phone).await?))
+}
+
+/// A login token is a short-lived credential. The response containing its URL
+/// must not be cached or written to logs by this handler.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrLoginResponse {
+    pub account_id: String,
+    pub url: String,
+    pub expires_at: i32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrAccountRequest {
+    pub account_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrPasswordRequest {
+    pub account_id: String,
+    pub password: String,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum QrLoginOutcome {
+    Pending {
+        url: String,
+        #[serde(rename = "expiresAt")]
+        expires_at: i32,
+    },
+    PasswordRequired,
+    Authorized {
+        user: UserInfo,
+    },
+}
+
+fn no_store<T>(value: T) -> ([(&'static str, &'static str); 1], Json<T>) {
+    ([("cache-control", "no-store")], Json(value))
+}
+
+fn check_qr_agent_start(agent: Option<&AgentIdentity>) -> Result<(), ApiError> {
+    if agent.is_some_and(|agent| {
+        agent
+            .account_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty())
+    }) {
+        return Err(ApiError::Forbidden(
+            "An account-restricted agent key cannot create a new account".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_qr_access(
+    ctx: &ServerContext,
+    user: &UserId,
+    agent: Option<&AgentIdentity>,
+    account_id: &str,
+) -> Result<(), ApiError> {
+    if !ctx.accounts.is_pending_owner(&user.0, account_id)
+        && !ctx.accounts.is_owner(&user.0, account_id)
+    {
+        return Err(ApiError::NotFound("QR login session not found".into()));
+    }
+    if agent.is_some_and(|agent| !agent.allows_account(account_id)) {
+        return Err(ApiError::Forbidden("account not in key allowlist".into()));
+    }
+    Ok(())
+}
+
+async fn qr_lock(
+    ctx: &ServerContext,
+    account_id: &str,
+) -> Result<Arc<tokio::sync::Mutex<()>>, ApiError> {
+    ctx.qr_locks
+        .lock()
+        .await
+        .get(account_id)
+        .cloned()
+        .ok_or_else(|| ApiError::NotFound("QR login session not found".into()))
+}
+
+pub async fn start_qr_login(
+    State(ctx): State<Arc<ServerContext>>,
+    Extension(user): Extension<UserId>,
+    agent: Option<Extension<AgentIdentity>>,
+) -> Result<([(&'static str, &'static str); 1], Json<QrLoginResponse>), ApiError> {
+    crate::providers::ensure_enabled(&ctx, crate::channel_telegram::TELEGRAM)?;
+    check_qr_agent_start(agent.as_ref().map(|a| &a.0))?;
+    ctx.rate.check_mutation(&user.0)?;
+    let (api_id, api_hash) = crate::routes::telegram_creds::resolve_credentials(&ctx, &user.0)
+        .await?
+        .ok_or_else(|| ApiError::BadRequest("Telegram API credentials not configured".into()))?;
+
+    let account_id = Uuid::new_v4().to_string();
+    let result = ctx
+        .manager
+        .start_qr_login(account_id.clone(), api_id, api_hash)
+        .await;
+    match result {
+        Ok(code) => {
+            if let Err(error) = ctx.accounts.reserve_pending(&user.0, &account_id) {
+                ctx.manager
+                    .cancel_qr_login(&account_id)
+                    .await
+                    .map_err(ApiError::internal)?;
+                return Err(error);
+            }
+            ctx.qr_locks
+                .lock()
+                .await
+                .insert(account_id.clone(), Arc::new(tokio::sync::Mutex::new(())));
+            let expiry_ctx = ctx.clone();
+            let expiry_account_id = account_id.clone();
+            let expiry_owner = user.0;
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(360)).await;
+                if let Err(error) = expiry_ctx.manager.cancel_qr_login(&expiry_account_id).await {
+                    tracing::warn!(account_id = %expiry_account_id, error = %error, "Failed to expire QR login");
+                }
+                if expiry_ctx
+                    .manager
+                    .get_client(&expiry_account_id)
+                    .await
+                    .is_none()
+                    && expiry_ctx
+                        .accounts
+                        .is_owner(&expiry_owner, &expiry_account_id)
+                {
+                    if let Err(error) = expiry_ctx.accounts.release(&expiry_account_id) {
+                        tracing::warn!(account_id = %expiry_account_id, error = %error, "Failed to release expired QR account");
+                    }
+                }
+                expiry_ctx.accounts.release_pending(&expiry_account_id);
+                expiry_ctx.qr_locks.lock().await.remove(&expiry_account_id);
+            });
+            Ok(no_store(QrLoginResponse {
+                account_id,
+                url: code.url,
+                expires_at: code.expires_at,
+            }))
+        }
+        Err(error) => {
+            if let Err(cleanup_error) = ctx.manager.cancel_qr_login(&account_id).await {
+                tracing::warn!(account_id = %account_id, error = %cleanup_error, "Failed to clean up QR login");
+            }
+            Err(ApiError::telegram(format!(
+                "Failed to start QR login: {error}"
+            )))
+        }
+    }
+}
+
+pub async fn poll_qr_login(
+    State(ctx): State<Arc<ServerContext>>,
+    Extension(owner): Extension<UserId>,
+    agent: Option<Extension<AgentIdentity>>,
+    Json(req): Json<QrAccountRequest>,
+) -> Result<([(&'static str, &'static str); 1], Json<QrLoginOutcome>), ApiError> {
+    crate::providers::ensure_enabled(&ctx, crate::channel_telegram::TELEGRAM)?;
+    let lock = qr_lock(&ctx, &req.account_id).await?;
+    let _guard = lock.lock().await;
+    check_qr_access(&ctx, &owner, agent.as_ref().map(|a| &a.0), &req.account_id)?;
+    let status = ctx
+        .manager
+        .poll_qr_login(&req.account_id)
+        .await
+        .map_err(|e| ApiError::telegram(format!("Failed to check QR login: {e}")))?;
+    let outcome = match status {
+        QrLoginStatus::Pending(code) => QrLoginOutcome::Pending {
+            url: code.url,
+            expires_at: code.expires_at,
+        },
+        QrLoginStatus::PasswordRequired => QrLoginOutcome::PasswordRequired,
+        QrLoginStatus::Authorized => {
+            ctx.accounts.promote_pending(&owner.0, &req.account_id)?;
+            let user = ctx
+                .manager
+                .finish_qr_login(&req.account_id, ctx.updates_context())
+                .await
+                .map_err(ApiError::internal)?;
+            QrLoginOutcome::Authorized { user }
+        }
+    };
+    Ok(no_store(outcome))
+}
+
+pub async fn check_qr_password(
+    State(ctx): State<Arc<ServerContext>>,
+    Extension(owner): Extension<UserId>,
+    agent: Option<Extension<AgentIdentity>>,
+    Json(req): Json<QrPasswordRequest>,
+) -> Result<([(&'static str, &'static str); 1], Json<QrLoginOutcome>), ApiError> {
+    crate::providers::ensure_enabled(&ctx, crate::channel_telegram::TELEGRAM)?;
+    let lock = qr_lock(&ctx, &req.account_id).await?;
+    let _guard = lock.lock().await;
+    check_qr_access(&ctx, &owner, agent.as_ref().map(|a| &a.0), &req.account_id)?;
+    let authorized = ctx
+        .manager
+        .check_qr_password(&req.account_id, req.password.as_bytes())
+        .await
+        .map_err(|e| ApiError::telegram(format!("Failed to check 2FA password: {e}")))?;
+    if !authorized {
+        return Err(ApiError::BadRequest("Incorrect 2FA password".into()));
+    }
+    ctx.accounts.promote_pending(&owner.0, &req.account_id)?;
+    let user = ctx
+        .manager
+        .finish_qr_login(&req.account_id, ctx.updates_context())
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(no_store(QrLoginOutcome::Authorized { user }))
+}
+
+pub async fn cancel_qr_login(
+    State(ctx): State<Arc<ServerContext>>,
+    Extension(owner): Extension<UserId>,
+    agent: Option<Extension<AgentIdentity>>,
+    Json(req): Json<QrAccountRequest>,
+) -> Result<StatusCode, ApiError> {
+    crate::providers::ensure_enabled(&ctx, crate::channel_telegram::TELEGRAM)?;
+    let lock = qr_lock(&ctx, &req.account_id).await?;
+    let _guard = lock.lock().await;
+    check_qr_access(&ctx, &owner, agent.as_ref().map(|a| &a.0), &req.account_id)?;
+    if !ctx.accounts.is_pending_owner(&owner.0, &req.account_id) {
+        return Err(ApiError::BadRequest("QR login already completed".into()));
+    }
+    let cancelled = ctx
+        .manager
+        .cancel_qr_login(&req.account_id)
+        .await
+        .map_err(ApiError::internal)?;
+    if !cancelled {
+        ctx.accounts.release_pending(&req.account_id);
+        return Err(ApiError::NotFound("QR login session not found".into()));
+    }
+    ctx.accounts.release_pending(&req.account_id);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -265,6 +510,6 @@ async fn current_user_info(
         first_name: me.first_name().unwrap_or("").to_string(),
         last_name: me.last_name().map(|s| s.to_string()),
         username: me.username().map(|s| s.to_string()),
-        phone: wrapper.phone.clone(),
+        phone: me.phone().unwrap_or(&wrapper.phone).to_string(),
     })
 }

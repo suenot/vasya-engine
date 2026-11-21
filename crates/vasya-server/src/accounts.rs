@@ -20,6 +20,7 @@ use crate::error::ApiError;
 pub struct AccountStore {
     path: PathBuf,
     owners: Mutex<HashMap<String, String>>, // account_id -> user_id
+    pending: Mutex<HashMap<String, String>>, // transient QR login reservations
 }
 
 impl AccountStore {
@@ -33,6 +34,7 @@ impl AccountStore {
         Ok(Self {
             path,
             owners: Mutex::new(owners),
+            pending: Mutex::new(HashMap::new()),
         })
     }
 
@@ -48,6 +50,10 @@ impl AccountStore {
 
     /// Claim-on-first-touch ownership check.
     pub fn ensure_access(&self, user_id: &str, account_id: &str) -> Result<(), ApiError> {
+        let pending = self.pending.lock().unwrap();
+        if pending.contains_key(account_id) {
+            return Err(ApiError::BadRequest("Account authorization pending".into()));
+        }
         let mut owners = self.owners.lock().unwrap();
         match owners.get(account_id) {
             Some(owner) if owner == user_id => Ok(()),
@@ -60,6 +66,49 @@ impl AccountStore {
                 Ok(())
             }
         }
+    }
+
+    /// Reserve a new QR login before any account route can claim its ID.
+    pub fn reserve_pending(&self, user_id: &str, account_id: &str) -> Result<(), ApiError> {
+        let mut pending = self.pending.lock().unwrap();
+        let owners = self.owners.lock().unwrap();
+        if pending.contains_key(account_id) || owners.contains_key(account_id) {
+            return Err(ApiError::BadRequest("Account ID already exists".into()));
+        }
+        pending.insert(account_id.to_string(), user_id.to_string());
+        Ok(())
+    }
+
+    pub fn is_pending_owner(&self, user_id: &str, account_id: &str) -> bool {
+        self.pending
+            .lock()
+            .unwrap()
+            .get(account_id)
+            .map(String::as_str)
+            == Some(user_id)
+    }
+
+    /// Persist ownership before the authenticated Telegram session is exposed.
+    pub fn promote_pending(&self, user_id: &str, account_id: &str) -> Result<(), ApiError> {
+        let mut pending = self.pending.lock().unwrap();
+        let mut owners = self.owners.lock().unwrap();
+        if owners.get(account_id).map(String::as_str) == Some(user_id) {
+            return Ok(());
+        }
+        if pending.get(account_id).map(String::as_str) != Some(user_id) {
+            return Err(ApiError::NotFound("QR login session not found".into()));
+        }
+        owners.insert(account_id.to_string(), user_id.to_string());
+        if let Err(error) = self.persist(&owners) {
+            owners.remove(account_id);
+            return Err(ApiError::internal(error));
+        }
+        pending.remove(account_id);
+        Ok(())
+    }
+
+    pub fn release_pending(&self, account_id: &str) {
+        self.pending.lock().unwrap().remove(account_id);
     }
 
     /// Non-claiming read-only ownership check (event filtering).
@@ -82,6 +131,7 @@ impl AccountStore {
 
     /// Drop ownership (after logout/account removal).
     pub fn release(&self, account_id: &str) -> Result<(), ApiError> {
+        self.pending.lock().unwrap().remove(account_id);
         let mut owners = self.owners.lock().unwrap();
         if owners.remove(account_id).is_some() {
             self.persist(&owners).map_err(ApiError::internal)?;
@@ -135,5 +185,24 @@ mod tests {
         store.ensure_access("alice", "acc-1").unwrap();
         store.release("acc-1").unwrap();
         store.ensure_access("bob", "acc-1").unwrap();
+    }
+
+    #[test]
+    fn qr_reservation_blocks_claim_until_promotion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let store = AccountStore::open(path.clone()).unwrap();
+        store.reserve_pending("alice", "qr-1").unwrap();
+        assert!(store.is_pending_owner("alice", "qr-1"));
+        assert!(store.ensure_access("bob", "qr-1").is_err());
+        assert!(store.ensure_access("alice", "qr-1").is_err());
+        assert!(store.promote_pending("bob", "qr-1").is_err());
+        assert!(store.list_for("alice").is_empty());
+        assert!(!AccountStore::open(path.clone())
+            .unwrap()
+            .is_owner("alice", "qr-1"));
+        store.promote_pending("alice", "qr-1").unwrap();
+        assert!(store.is_owner("alice", "qr-1"));
+        assert!(AccountStore::open(path).unwrap().is_owner("alice", "qr-1"));
     }
 }

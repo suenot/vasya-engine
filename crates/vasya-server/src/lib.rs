@@ -162,6 +162,7 @@ pub fn build_context(
         chat_cache: tokio::sync::RwLock::new(Default::default()),
         pending_logins: tokio::sync::Mutex::new(Default::default()),
         pending_passwords: tokio::sync::Mutex::new(Default::default()),
+        qr_locks: tokio::sync::Mutex::new(Default::default()),
         active_calls: Arc::new(tokio::sync::RwLock::new(Default::default())),
         active_group_calls: Arc::new(tokio::sync::RwLock::new(Default::default())),
         media_dir,
@@ -178,11 +179,36 @@ pub fn build_router(ctx: Arc<ServerContext>) -> axum::Router {
 /// Load sessions from disk and start an update pump (events → bus) for each.
 /// Standalone-server boot path; returns the loaded account ids.
 pub async fn start_existing_sessions(ctx: &ServerContext) -> Result<Vec<String>> {
+    // Core discards marked, unfinished QR sessions on startup. If ownership
+    // was persisted just before a crash, release it after core's cleanup.
+    let mut unfinished_qr_accounts = Vec::new();
+    match std::fs::read_dir(&ctx.manager.sessions_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.context("failed to inspect QR login session")?;
+                let name = entry.file_name();
+                if let Some(account_id) = name
+                    .to_str()
+                    .and_then(|name| name.strip_suffix(".qr-pending"))
+                {
+                    unfinished_qr_accounts.push(account_id.to_string());
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("failed to inspect QR login sessions"),
+    }
     let loaded = ctx
         .manager
         .load_existing_sessions()
         .await
         .context("failed to load sessions")?;
+
+    for account_id in unfinished_qr_accounts {
+        if !loaded.contains(&account_id) {
+            ctx.accounts.release(&account_id)?;
+        }
+    }
 
     for account_id in &loaded {
         if let Err(e) = ctx

@@ -104,6 +104,19 @@ pub fn api_router(ctx: Arc<ServerContext>) -> Router {
             "/telegram/login/code",
             post(telegram_auth::request_login_code),
         )
+        .route("/telegram/login/qr", post(telegram_auth::start_qr_login))
+        .route(
+            "/telegram/login/qr/poll",
+            post(telegram_auth::poll_qr_login),
+        )
+        .route(
+            "/telegram/login/qr/password",
+            post(telegram_auth::check_qr_password),
+        )
+        .route(
+            "/telegram/login/qr/cancel",
+            post(telegram_auth::cancel_qr_login),
+        )
         .route("/telegram/login/verify", post(telegram_auth::verify_code))
         .route(
             "/telegram/login/password",

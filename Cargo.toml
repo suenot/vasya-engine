@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/vasya-channel", "crates/vasya-channel-email", "crates/vasya-core", "crates/vasya-server"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.4.0"
 edition = "2021"
 license = "Unlicense"
 
