@@ -65,14 +65,19 @@ pub async fn list(State(ctx): State<Arc<ServerContext>>) -> Json<Vec<vasya_chann
 pub async fn accounts(
     State(ctx): State<Arc<ServerContext>>,
     Extension(user): Extension<UserId>,
+    agent: Option<Extension<crate::agent_keys::AgentIdentity>>,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<vasya_channel::AccountId>>, ApiError> {
     let provider = ctx.providers.get(&id).map_err(registry_error)?;
-    provider
+    let mut list = provider
         .list_accounts(&Caller::new(user.0))
         .await
-        .map(Json)
-        .map_err(provider_error)
+        .map_err(provider_error)?;
+    // An agent key with an account allowlist only sees those accounts.
+    if let Some(Extension(agent)) = agent {
+        list.retain(|a| agent.allows_account(&a.0));
+    }
+    Ok(Json(list))
 }
 
 #[derive(Deserialize)]

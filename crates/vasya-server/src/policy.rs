@@ -35,6 +35,8 @@ pub(crate) fn required_scope(method: &Method, segments: &[&str]) -> Option<&'sta
     match segments {
         ["events"] => Some("events:read"),
         ["telegram", ..] => Some("telegram:login"),
+        // Provider discovery and the caller's accounts on a provider.
+        ["providers"] | ["providers", _, "accounts"] => Some("accounts:read"),
         ["providers", _, "accounts", _, "chats"] => Some("chats:read"),
         ["providers", _, "accounts", _, "chats", _, "messages"] => Some(if get {
             "messages:read"
@@ -151,7 +153,7 @@ pub async fn agent_policy(
     // Per-account allowlist: for any /accounts/{acc}/… target, the key must
     // be allowed to reach {acc}. Keys without an allowlist reach all of the
     // owner's accounts (unchanged behavior).
-    if let ["accounts", acc, ..] = segments.as_slice() {
+    if let ["accounts", acc, ..] | ["providers", _, "accounts", acc, ..] = segments.as_slice() {
         if !agent.allows_account(acc) {
             return Err(ApiError::Forbidden("account not in key allowlist".into()));
         }

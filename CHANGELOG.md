@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-14
+
+### Fixed
+
+- Agent keys can now list providers and their accounts (`GET /providers`, `GET /providers/{id}/accounts`, scope `accounts:read`); before, both answered "No agent scope covers this endpoint".
+- A key restricted to specific accounts was not restricted on the generic provider routes (`/providers/{id}/accounts/{acc}/...`), so it could read and send through other accounts of the same owner. The account allowlist now applies there too, and the account list shows only allowlisted accounts.
+
 ## [0.7.0] - 2026-12-14
 
 ### Added

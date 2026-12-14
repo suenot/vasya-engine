@@ -2063,6 +2063,39 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn agent_key_reads_and_sends_only_allowlisted_whatsapp_accounts_via_generic_routes() {
+            let (_d, app) = app();
+            let a = add(&app, serde_json::json!({"kind":"import","label":"A","me":"Me"})).await;
+            let b = add(&app, serde_json::json!({"kind":"import","label":"B","me":"Me"})).await;
+            let (a_id, b_id) = (a["account_id"].as_str().unwrap().to_string(), b["account_id"].as_str().unwrap().to_string());
+            let res = app.clone().oneshot(req("POST", "/api/v1/agent-keys", Some(serde_json::json!({
+                "name": "bot", "scopes": ["accounts:read", "chats:read", "messages:read"], "accountIds": [a_id]
+            })))).await.unwrap();
+            let secret = body_json(res).await["secret"].as_str().unwrap().to_string();
+            let get = |path: String| Request::get(path).header("Authorization", format!("Bearer {secret}")).body(Body::empty()).unwrap();
+
+            // discovery and the account list work, and the list shows only the allowlisted account
+            let res = app.clone().oneshot(get("/api/v1/providers".into())).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let res = app.clone().oneshot(get("/api/v1/providers/whatsapp/accounts".into())).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let list = body_json(res).await;
+            assert_eq!(list.as_array().unwrap().len(), 1, "got {list}");
+            // the other account is refused on every provider route
+            for tail in ["chats", "chats/x/messages"] {
+                let res = app.clone().oneshot(get(format!("/api/v1/providers/whatsapp/accounts/{b_id}/{tail}"))).await.unwrap();
+                assert_eq!(res.status(), StatusCode::FORBIDDEN, "{tail}");
+            }
+            let res = app.clone().oneshot(get(format!("/api/v1/providers/whatsapp/accounts/{}/chats", a["account_id"].as_str().unwrap()))).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            // no send scope: sending is refused
+            let res = app.clone().oneshot(Request::post(format!("/api/v1/providers/whatsapp/accounts/{}/chats/x/messages", a["account_id"].as_str().unwrap()))
+                .header("Authorization", format!("Bearer {secret}")).header("content-type", "application/json")
+                .body(Body::from("{\"text\":\"hi\"}")).unwrap()).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        }
+
+        #[tokio::test]
         async fn import_flow_reads_through_generic_routes_and_is_encrypted_at_rest() {
             let (dir, app) = app();
             let acc = add(&app, serde_json::json!({"kind": "import", "label": "Phone", "me": "Me"})).await;
