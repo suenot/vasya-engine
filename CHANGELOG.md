@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-14
+
+### Added
+
+- Several saved translation providers per user ("profiles"): OpenAI-compatible (OpenRouter, OpenAI, local servers) and Anthropic's native Messages API, each with its own model and write-only key. Switch the active one, or pick one per request with `profileId`. `GET /translation/presets` lists ready setups for OpenRouter, Anthropic and OpenAI; the user brings their own key.
+- Routes `POST /translation/profiles`, `PUT|DELETE /translation/profiles/{id}`, `POST /translation/profiles/{id}/activate`. All stay human-session only: agent keys cannot read or use translation.
+
+### Changed
+
+- `GET/PUT /translation/settings` still work and now act on the active profile; the response adds `kind`, `active` and `profiles`. A settings file written by an older version is migrated to a "default" profile on first read, with its key kept.
+
 ## [0.6.0] - 2026-12-14
 
 ### Added

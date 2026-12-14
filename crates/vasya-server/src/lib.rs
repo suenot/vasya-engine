@@ -474,6 +474,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn translation_profiles_over_http_keep_keys_private_and_are_human_only() {
+        let (_d, app) = test_app("tok");
+        let create = |name: &str, kind: &str, url: &str, key: &str| {
+            Request::post("/api/v1/translation/profiles")
+                .header("Authorization", "Bearer tok")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({"name":name,"kind":kind,"base_url":url,"model":"m","api_key":key}).to_string()))
+                .unwrap()
+        };
+        let res = app.clone().oneshot(create("OR", "openai", "https://openrouter.ai/api/v1", "or-private-key")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = app.clone().oneshot(create("AN", "anthropic", "https://api.anthropic.com", "an-private-key")).await.unwrap();
+        let body = body_json(res).await;
+        assert_eq!(body["profiles"].as_array().unwrap().len(), 2);
+        assert_eq!(body["kind"], "openai");
+        assert!(!body.to_string().contains("private-key"));
+        let second = body["profiles"][1]["id"].as_str().unwrap().to_string();
+        let res = app.clone().oneshot(Request::post(format!("/api/v1/translation/profiles/{second}/activate")).header("Authorization", "Bearer tok").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(body_json(res).await["kind"], "anthropic");
+        let res = app.clone().oneshot(Request::get("/api/v1/translation/presets").header("Authorization", "Bearer tok").body(Body::empty()).unwrap()).await.unwrap();
+        let presets = body_json(res).await;
+        assert!(presets.as_array().unwrap().iter().any(|p| p["id"] == "openrouter"));
+        let res = app.clone().oneshot(Request::delete(format!("/api/v1/translation/profiles/{second}")).header("Authorization", "Bearer tok").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(body_json(res).await["profiles"].as_array().unwrap().len(), 1);
+        let res = app.clone().oneshot(Request::delete("/api/v1/translation/profiles/nope").header("Authorization", "Bearer tok").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn translation_is_human_only_bounded_and_never_exposes_key() {
         let (_dir, app) = test_app("tok");
         let unauth = app

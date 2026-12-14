@@ -97,6 +97,21 @@ pub fn api_router(ctx: Arc<ServerContext>) -> Router {
                 .put(translation::put_settings)
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
+        .route("/translation/presets", get(translation::list_presets))
+        .route(
+            "/translation/profiles",
+            post(translation::create_profile).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/translation/profiles/{id}",
+            put(translation::update_profile)
+                .delete(translation::delete_profile)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/translation/profiles/{id}/activate",
+            post(translation::activate_profile),
+        )
         .route(
             "/translation/translate",
             post(translation::translate).layer(DefaultBodyLimit::max(256 * 1024)),

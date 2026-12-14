@@ -189,12 +189,21 @@ pub async fn openapi_json() -> Json<serde_json::Value> {
                     } } } } },
                 "responses": { "200": { "description": "{base_url, model, api_key_set}" } } }
         },
+        "/api/v1/translation/presets": { "get": op("Human session only. Ready-made provider setups (OpenRouter, Anthropic, OpenAI); the key is always the user's own", "translation") },
+        "/api/v1/translation/profiles": { "post": { "summary": "Human session only. Save a provider profile {name, kind: openai|anthropic, base_url, model, api_key?}; the first one becomes active; returns the settings with every profile (keys never returned)",
+            "tags": ["translation"], "responses": { "200": { "description": "{base_url, model, api_key_set, kind, active, profiles[]}" } } } },
+        "/api/v1/translation/profiles/{id}": {
+            "put": op("Human session only. Change a profile; omit api_key to keep it, empty string clears", "translation"),
+            "delete": op("Human session only. Delete a profile; the active one falls back to the first remaining", "translation")
+        },
+        "/api/v1/translation/profiles/{id}/activate": { "post": op("Human session only. Make a profile the active one", "translation") },
         "/api/v1/translation/translate": { "post": {
             "summary": "Human session only. Translate using the configured provider. Input up to 32 KiB; failures never return original text as a translation",
             "tags": ["translation"],
             "requestBody": { "required": true, "content": { "application/json": { "schema": {
                 "type": "object", "required": ["text", "targetLanguage"], "properties": {
-                    "text": { "type": "string" }, "targetLanguage": { "type": "string" }
+                    "text": { "type": "string" }, "targetLanguage": { "type": "string" },
+                    "profileId": { "type": "string", "description": "Saved profile id; omit for the active one" }
                 } } } } },
             "responses": { "200": { "description": "{text}" }, "400": { "description": "Invalid input, unavailable settings, or provider failure" } }
         } },
