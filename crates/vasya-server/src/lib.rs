@@ -2203,6 +2203,56 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn sse_delivers_whatsapp_events_with_provider_and_labels_telegram_ones() {
+            use tokio_stream::StreamExt;
+            let dir = tempfile::tempdir().unwrap();
+            let manager = Arc::new(TelegramClientManager::with_key_provider(
+                dir.path().join("sessions"), 1, "hash".into(),
+                Arc::new(vasya_core::telegram::master_key::FileKeyProvider::new(dir.path().join("master.key"))),
+            ));
+            let mut options = ServerOptions::new(AuthMode::EmbeddedLocal { token: "tok".into() }, dir.path().join("data"));
+            options.whatsapp_cloud = Some(Arc::new(FakeCloud));
+            options.whatsapp_personal = Some((Arc::new(FakeBridge), "sidecar-token-0123456789abcdef".into()));
+            let ctx = build_context(manager, options).unwrap();
+            let events = ctx.events.clone();
+            let app = build_router(ctx);
+
+            let acc = add(&app, serde_json::json!({"kind":"personal","label":"Me","accept_tos_risk":true})).await;
+            let id = acc["account_id"].as_str().unwrap().to_string();
+            let cloud = add(&app, serde_json::json!({"kind":"cloud","label":"B","phone_number_id":"1","access_token":"t","app_secret":"s","verify_token":"v"})).await;
+            let owner = cloud["webhook_path"].as_str().unwrap().split('/').nth(2).unwrap().to_string();
+
+            let res = app.clone().oneshot(req("GET", "/api/v1/events", None)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let mut stream = res.into_body().into_data_stream();
+
+            let push = Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/whatsapp/personal/ingest/{owner}/{id}"))
+                .header("content-type", "application/json")
+                .header("Authorization", "Bearer sidecar-token-0123456789abcdef")
+                .body(Body::from(serde_json::json!({"id":"M1","chat":"79001112233","title":"Ivan","sender":"Ivan","outgoing":false,"text":"hello sse"}).to_string()))
+                .unwrap();
+            assert_eq!(app.clone().oneshot(push).await.unwrap().status(), StatusCode::OK);
+            // A Telegram-style event (no provider field, has accountId) gets labelled.
+            {
+                use vasya_core::events::EventSink;
+                events.emit("telegram:new-message", serde_json::json!({"accountId": "no-such-account", "chatId": 1}));
+            }
+
+            let mut seen = String::new();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !seen.contains("hello sse") && tokio::time::Instant::now() < deadline {
+                if let Ok(Some(Ok(chunk))) = tokio::time::timeout(std::time::Duration::from_millis(500), stream.next()).await {
+                    seen.push_str(&String::from_utf8_lossy(&chunk));
+                }
+            }
+            assert!(seen.contains("whatsapp:new-message"), "got {seen}");
+            assert!(seen.contains("\"provider\":\"whatsapp\""), "got {seen}");
+            assert!(!seen.contains("no-such-account"), "an event for an account the user does not own leaked: {seen}");
+        }
+
+        #[tokio::test]
         async fn personal_account_is_refused_without_sidecar_and_works_with_one() {
             // no sidecar: refused even with the acknowledgement
             let (_d, app0) = app();

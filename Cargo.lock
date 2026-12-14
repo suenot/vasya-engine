@@ -3441,7 +3441,7 @@ dependencies = [
 
 [[package]]
 name = "vasya-channel-email"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "async-imap",
  "async-trait",
@@ -3460,7 +3460,7 @@ dependencies = [
 
 [[package]]
 name = "vasya-channel-whatsapp"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "async-trait",
  "hmac",

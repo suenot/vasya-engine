@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-14
+
+### Fixed
+
+- New WhatsApp messages never reached `GET /events` (SSE): events were matched only against the Telegram account list, so every non-Telegram event was dropped. Provider events are now checked against the provider's own accounts for the caller, and the agent account allowlist still applies.
+
+### Added
+
+- Every SSE event for an account now carries a `provider` field (`"telegram"` is added to the existing Telegram events, `"whatsapp"` comes from the provider), so clients can route by messenger. GraphQL subscriptions stay Telegram-only.
+
 ## [0.7.1] - 2026-12-14
 
 ### Fixed

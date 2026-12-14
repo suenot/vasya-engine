@@ -45,47 +45,83 @@ pub async fn sse_events(
     }
 
     let rx = ctx.events.subscribe();
+    let host = ctx.clone();
 
-    let stream = BroadcastStream::new(rx).filter_map(move |item| {
-        let event = match item {
-            Ok(event) => event,
-            // Ask consumers to resynchronize after an event gap. No account data is exposed.
-            Err(_) => return Some(Ok(SseEvent::default().event("native:resync").data("{}"))),
-        };
+    let stream = BroadcastStream::new(rx)
+        .then(move |item| {
+            let ctx = host.clone();
+            let user_id = user_id.clone();
+            let agent = agent.clone();
+            let want = filter.account.clone();
+            async move {
+                let event = match item {
+                    Ok(event) => event,
+                    // Ask consumers to resynchronize after an event gap. No account data is exposed.
+                    Err(_) => {
+                        return Some(Ok(SseEvent::default().event("native:resync").data("{}")))
+                    }
+                };
 
-        let account = event
-            .payload
-            .get("accountId")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+                let account = event
+                    .payload
+                    .get("accountId")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                // Telegram events carry no provider id; other messengers name theirs.
+                let provider = event
+                    .payload
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
 
-        // Per-user isolation: only events for accounts the caller owns, and —
-        // for agent keys — only accounts within the key's allowlist (an agent
-        // with no ?account filter must still not receive excluded accounts).
-        // Events without accountId go to the embedded local user only.
-        let allowed = match &account {
-            Some(acc) => {
-                ctx.accounts.is_owner(&user_id, acc)
-                    && agent.as_ref().map_or(true, |a| a.allows_account(acc))
+                // Per-user isolation: only events for accounts the caller owns, and —
+                // for agent keys — only accounts within the key's allowlist (an agent
+                // with no ?account filter must still not receive excluded accounts).
+                // Events without accountId go to the embedded local user only.
+                let allowed = match (&account, &provider) {
+                    (Some(acc), Some(provider)) => {
+                        owns_on_provider(&ctx, &user_id, provider, acc).await
+                            && agent.as_ref().map_or(true, |a| a.allows_account(acc))
+                    }
+                    (Some(acc), None) => {
+                        ctx.accounts.is_owner(&user_id, acc)
+                            && agent.as_ref().map_or(true, |a| a.allows_account(acc))
+                    }
+                    (None, _) => user_id == LOCAL_USER_ID,
+                };
+                if !allowed {
+                    return None;
+                }
+
+                if let Some(want) = &want {
+                    if account.as_deref() != Some(want.as_str()) {
+                        return None;
+                    }
+                }
+
+                let mut payload = event.payload;
+                if provider.is_none() && account.is_some() {
+                    if let Some(object) = payload.as_object_mut() {
+                        object.insert("provider".into(), "telegram".into());
+                    }
+                }
+                let sse = SseEvent::default().event(event.name).json_data(payload).ok()?;
+                Some(Ok(sse))
             }
-            None => user_id == LOCAL_USER_ID,
-        };
-        if !allowed {
-            return None;
-        }
-
-        if let Some(want) = &filter.account {
-            if account.as_deref() != Some(want.as_str()) {
-                return None;
-            }
-        }
-
-        let sse = SseEvent::default()
-            .event(event.name)
-            .json_data(event.payload)
-            .ok()?;
-        Some(Ok(sse))
-    });
+        })
+        .filter_map(|item| item);
 
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+/// Whether `user` owns `account` on a non-Telegram provider (asked of the provider itself).
+async fn owns_on_provider(ctx: &ServerContext, user: &str, provider: &str, account: &str) -> bool {
+    let Ok(provider) = ctx.providers.get(provider) else {
+        return false;
+    };
+    provider
+        .list_accounts(&vasya_channel::Caller::new(user))
+        .await
+        .map(|list| list.iter().any(|a| a.0 == account))
+        .unwrap_or(false)
 }
