@@ -27,6 +27,8 @@ pub const ALL_SCOPES: &[&str] = &[
     "messages:read",
     "messages:send",
     "messages:forward",
+    "messages:edit",
+    "messages:delete",
     "folders:read",
     "folders:write",
     "events:read",
@@ -69,6 +71,14 @@ pub const SCOPE_DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "messages:forward",
         "Forward messages (POST /accounts/{acc}/messages/forward)",
+    ),
+    (
+        "messages:edit",
+        "Edit own messages and pin or unpin messages",
+    ),
+    (
+        "messages:delete",
+        "Delete messages (POST /accounts/{acc}/chats/{chat}/messages/delete)",
     ),
     ("folders:read", "Read folders and tabs"),
     (

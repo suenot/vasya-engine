@@ -173,7 +173,7 @@ impl ChannelProvider for TelegramProvider {
         let ctx = self.ctx()?;
         let Outgoing::Text { text } = outgoing;
         let sent =
-            messages::send_message_op(&ctx, &user(caller), &acct.0, chat_id(chat)?, text, None)
+            messages::send_message_op(&ctx, &user(caller), &acct.0, chat_id(chat)?, text, None, None)
                 .await?;
         Ok(to_message(sent))
     }

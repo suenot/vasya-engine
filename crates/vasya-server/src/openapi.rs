@@ -178,6 +178,16 @@ pub async fn openapi_json() -> Json<serde_json::Value> {
         "/api/v1/accounts/{acc}/group-calls/leave": { "post": op("Leave a group call {callId} (204)", "calls") },
         "/api/v1/accounts/{acc}/group-calls/participants": { "get": op("List group call participants; query: callId, accessHash", "calls") },
         "/api/v1/accounts/{acc}/group-calls/mute": { "post": op("Mute/unmute self in a group call {callId, muted} (204)", "calls") },
+        "/api/v1/accounts/{acc}/chats/{chat_id}/messages/{message_id}": { "put": { "summary": "Edit own message {text} (204; scope messages:edit)", "tags": ["messages"],
+            "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["text"], "properties": { "text": { "type": "string" } } } } } },
+            "responses": { "204": { "description": "Edited" } } } },
+        "/api/v1/accounts/{acc}/chats/{chat_id}/messages/delete": { "post": { "summary": "Delete 1-100 messages {messageIds} for everyone where allowed (scope messages:delete); returns {deleted}", "tags": ["messages"],
+            "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["messageIds"], "properties": { "messageIds": { "type": "array", "items": { "type": "integer" } } } } } } },
+            "responses": { "200": { "description": "{deleted}" } } } },
+        "/api/v1/accounts/{acc}/chats/{chat_id}/messages/{message_id}/pin": {
+            "post": op("Pin a message (204; scope messages:edit)", "messages"),
+            "delete": op("Unpin a message (204; scope messages:edit)", "messages")
+        },
         "/api/v1/translation/settings": {
             "get": op("Human session only. Translation settings {base_url, model, api_key_set}; credentials are never returned", "translation"),
             "put": { "summary": "Human session only. Save encrypted per-user provider settings. Omit api_key to preserve; empty string clears",

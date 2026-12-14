@@ -64,6 +64,9 @@ pub(crate) fn required_scope(method: &Method, segments: &[&str]) -> Option<&'sta
         ["accounts", _, "chats", _, "messages", _, "media"] => Some("messages:read"),
         ["accounts", _, "chats", _, "media"] => Some("messages:send"),
         ["accounts", _, "messages", "forward"] => Some("messages:forward"),
+        ["accounts", _, "chats", _, "messages", "delete"] => Some("messages:delete"),
+        ["accounts", _, "chats", _, "messages", _, "pin"] => Some("messages:edit"),
+        ["accounts", _, "chats", _, "messages", _] => Some("messages:edit"), // PUT
         ["accounts", _, "chats", _, "read"] => Some("messages:send"),
         ["accounts", _, "search"] => Some("chats:read"),
         ["accounts", _, "messages", "search"] => Some("messages:read"),

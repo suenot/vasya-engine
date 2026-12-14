@@ -182,6 +182,18 @@ pub fn api_router(ctx: Arc<ServerContext>) -> Router {
             post(messages::send_media).layer(DefaultBodyLimit::max(MEDIA_BODY_LIMIT)),
         )
         .route(
+            "/accounts/{acc}/chats/{chat_id}/messages/{message_id}",
+            put(messages::edit_message).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/accounts/{acc}/chats/{chat_id}/messages/delete",
+            post(messages::delete_messages).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/accounts/{acc}/chats/{chat_id}/messages/{message_id}/pin",
+            post(messages::pin_message).delete(messages::unpin_message),
+        )
+        .route(
             "/accounts/{acc}/messages/forward",
             post(messages::forward_messages),
         )

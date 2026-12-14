@@ -523,7 +523,7 @@ impl MutationRoot {
             authorize(ctx, "messages:send", Some(&account_id))?,
         );
         Ok(
-            routes::messages::send_message_op(sctx, user, &account_id, chat_id, text, topic_id)
+            routes::messages::send_message_op(sctx, user, &account_id, chat_id, text, topic_id, None)
                 .await?,
         )
     }

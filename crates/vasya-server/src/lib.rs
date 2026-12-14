@@ -1475,6 +1475,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn message_actions_have_own_scopes_and_validate_input() {
+        let (_dir, app) = test_app("tok");
+        let (_id, plain) = create_agent_key(&app, &["messages:send"]).await;
+        let call = |method: &str, path: &str, key: &str, body: &str| {
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("Authorization", format!("Bearer {key}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        // messages:send alone covers none of the new actions
+        for (m, p, b, scope) in [
+            ("PUT", "/api/v1/accounts/a/chats/1/messages/5", "{\"text\":\"x\"}", "messages:edit"),
+            ("POST", "/api/v1/accounts/a/chats/1/messages/5/pin", "{}", "messages:edit"),
+            ("DELETE", "/api/v1/accounts/a/chats/1/messages/5/pin", "", "messages:edit"),
+            ("POST", "/api/v1/accounts/a/chats/1/messages/delete", "{\"messageIds\":[5]}", "messages:delete"),
+        ] {
+            let res = app.clone().oneshot(call(m, p, &plain, b)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{m} {p}");
+            assert!(body_json(res).await["error"].as_str().unwrap().contains(scope), "{m} {p}");
+        }
+        // with the scopes, bad input is a 400 before any Telegram call
+        let (_id, full) = create_agent_key(&app, &["messages:edit", "messages:delete"]).await;
+        for (m, p, b) in [
+            ("PUT", "/api/v1/accounts/a/chats/1/messages/5", "{\"text\":\"  \"}"),
+            ("POST", "/api/v1/accounts/a/chats/1/messages/delete", "{\"messageIds\":[]}"),
+            ("POST", "/api/v1/accounts/a/chats/1/messages/delete", "{\"messageIds\":[0]}"),
+        ] {
+            let res = app.clone().oneshot(call(m, p, &full, b)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{m} {p}");
+        }
+        let many = format!("{{\"messageIds\":{:?}}}", (1..=101).collect::<Vec<i32>>());
+        let res = app.clone().oneshot(call("POST", "/api/v1/accounts/a/chats/1/messages/delete", &full, &many)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn revoked_agent_key_is_unauthorized() {
         let (_dir, app) = test_app("tok");
         let (id, secret) = create_agent_key(&app, &["accounts:read"]).await;

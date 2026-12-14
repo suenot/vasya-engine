@@ -249,6 +249,9 @@ pub async fn get_messages(
 pub struct SendMessageRequest {
     pub text: String,
     pub topic_id: Option<i32>,
+    /// Reply to this message id.
+    #[serde(default)]
+    pub reply_to_message_id: Option<i32>,
 }
 
 pub(crate) async fn send_message_op(
@@ -258,9 +261,13 @@ pub(crate) async fn send_message_op(
     chat_id: i64,
     text: String,
     topic_id: Option<i32>,
+    reply_to_message_id: Option<i32>,
 ) -> Result<Message, ApiError> {
     if text.trim().is_empty() {
         return Err(ApiError::BadRequest("Message text cannot be empty".into()));
+    }
+    if reply_to_message_id.is_some_and(|id| id <= 0) {
+        return Err(ApiError::BadRequest("Message id must be positive".into()));
     }
 
     let wrapper = account_client(ctx, user, account_id).await?;
@@ -268,13 +275,11 @@ pub(crate) async fn send_message_op(
 
     let chat = resolve_peer(&wrapper, chat_id).await?;
 
-    let input_msg = if let Some(tid) = topic_id {
-        grammers_client::InputMessage::new()
-            .text(&text)
-            .reply_to(Some(tid))
-    } else {
-        grammers_client::InputMessage::new().text(&text)
-    };
+    // A reply target wins over the forum topic id: Telegram places the reply
+    // inside the topic its target belongs to.
+    let input_msg = grammers_client::InputMessage::new()
+        .text(&text)
+        .reply_to(reply_to_message_id.or(topic_id));
 
     let sent = wrapper
         .client
@@ -295,7 +300,16 @@ pub async fn send_message(
     Json(req): Json<SendMessageRequest>,
 ) -> Result<Json<Message>, ApiError> {
     Ok(Json(
-        send_message_op(&ctx, &user.0, &account_id, chat_id, req.text, req.topic_id).await?,
+        send_message_op(
+            &ctx,
+            &user.0,
+            &account_id,
+            chat_id,
+            req.text,
+            req.topic_id,
+            req.reply_to_message_id,
+        )
+        .await?,
     ))
 }
 
@@ -614,4 +628,138 @@ mod tests {
         assert_eq!(clamp_message_limit(Some(usize::MAX)), MAX_MESSAGE_LIMIT);
         assert_eq!(clamp_message_limit(Some(500_000_000)), MAX_MESSAGE_LIMIT);
     }
+}
+
+#[derive(Deserialize)]
+pub struct EditMessageRequest {
+    pub text: String,
+}
+
+pub(crate) async fn edit_message_op(
+    ctx: &Arc<ServerContext>,
+    user: &UserId,
+    account_id: &str,
+    chat_id: i64,
+    message_id: i32,
+    text: String,
+) -> Result<(), ApiError> {
+    if text.trim().is_empty() {
+        return Err(ApiError::BadRequest("Message text cannot be empty".into()));
+    }
+    if message_id <= 0 {
+        return Err(ApiError::BadRequest("Message id must be positive".into()));
+    }
+    let wrapper = account_client(ctx, user, account_id).await?;
+    ctx.rate.check_mutation(account_id)?;
+    let chat = resolve_peer(&wrapper, chat_id).await?;
+    wrapper
+        .client
+        .edit_message(
+            PeerRef::from(&chat),
+            message_id,
+            grammers_client::InputMessage::new().text(&text),
+        )
+        .await
+        .map_err(|e| ApiError::telegram(format!("Failed to edit message: {e}")))
+}
+
+/// PUT /accounts/{acc}/chats/{chat_id}/messages/{message_id}  {text}
+pub async fn edit_message(
+    State(ctx): State<Arc<ServerContext>>,
+    user: Extension<UserId>,
+    Path((account_id, chat_id, message_id)): Path<(String, i64, i32)>,
+    Json(req): Json<EditMessageRequest>,
+) -> Result<StatusCode, ApiError> {
+    edit_message_op(&ctx, &user.0, &account_id, chat_id, message_id, req.text).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteMessagesRequest {
+    pub message_ids: Vec<i32>,
+}
+
+/// Telegram accepts up to 100 ids per call.
+const MAX_DELETE_IDS: usize = 100;
+
+pub(crate) async fn delete_messages_op(
+    ctx: &Arc<ServerContext>,
+    user: &UserId,
+    account_id: &str,
+    chat_id: i64,
+    message_ids: &[i32],
+) -> Result<usize, ApiError> {
+    if message_ids.is_empty() || message_ids.len() > MAX_DELETE_IDS {
+        return Err(ApiError::BadRequest(format!(
+            "Provide between 1 and {MAX_DELETE_IDS} message ids"
+        )));
+    }
+    if message_ids.iter().any(|id| *id <= 0) {
+        return Err(ApiError::BadRequest("Message ids must be positive".into()));
+    }
+    tracing::info!(account_id = %account_id, chat_id, count = message_ids.len(), "Deleting messages");
+    let wrapper = account_client(ctx, user, account_id).await?;
+    ctx.rate.check_mutation(account_id)?;
+    let chat = resolve_peer(&wrapper, chat_id).await?;
+    wrapper
+        .client
+        .delete_messages(PeerRef::from(&chat), message_ids)
+        .await
+        .map_err(|e| ApiError::telegram(format!("Failed to delete messages: {e}")))
+}
+
+/// POST /accounts/{acc}/chats/{chat_id}/messages/delete  {messageIds}
+pub async fn delete_messages(
+    State(ctx): State<Arc<ServerContext>>,
+    user: Extension<UserId>,
+    Path((account_id, chat_id)): Path<(String, i64)>,
+    Json(req): Json<DeleteMessagesRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let deleted =
+        delete_messages_op(&ctx, &user.0, &account_id, chat_id, &req.message_ids).await?;
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+pub(crate) async fn pin_message_op(
+    ctx: &Arc<ServerContext>,
+    user: &UserId,
+    account_id: &str,
+    chat_id: i64,
+    message_id: i32,
+    pinned: bool,
+) -> Result<(), ApiError> {
+    if message_id <= 0 {
+        return Err(ApiError::BadRequest("Message id must be positive".into()));
+    }
+    let wrapper = account_client(ctx, user, account_id).await?;
+    ctx.rate.check_mutation(account_id)?;
+    let chat = resolve_peer(&wrapper, chat_id).await?;
+    let peer = PeerRef::from(&chat);
+    let result = if pinned {
+        wrapper.client.pin_message(peer, message_id).await
+    } else {
+        wrapper.client.unpin_message(peer, message_id).await
+    };
+    result.map_err(|e| ApiError::telegram(format!("Failed to change pin: {e}")))
+}
+
+/// POST /accounts/{acc}/chats/{chat_id}/messages/{message_id}/pin
+pub async fn pin_message(
+    State(ctx): State<Arc<ServerContext>>,
+    user: Extension<UserId>,
+    Path((account_id, chat_id, message_id)): Path<(String, i64, i32)>,
+) -> Result<StatusCode, ApiError> {
+    pin_message_op(&ctx, &user.0, &account_id, chat_id, message_id, true).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// DELETE /accounts/{acc}/chats/{chat_id}/messages/{message_id}/pin
+pub async fn unpin_message(
+    State(ctx): State<Arc<ServerContext>>,
+    user: Extension<UserId>,
+    Path((account_id, chat_id, message_id)): Path<(String, i64, i32)>,
+) -> Result<StatusCode, ApiError> {
+    pin_message_op(&ctx, &user.0, &account_id, chat_id, message_id, false).await?;
+    Ok(StatusCode::NO_CONTENT)
 }

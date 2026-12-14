@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-14
+
+### Added
+
+- Telegram message actions over REST: reply (`replyToMessageId` on the send route), edit own message (`PUT /accounts/{acc}/chats/{chat}/messages/{id}`), delete 1 to 100 messages (`POST .../messages/delete`, returns `{deleted}`), pin and unpin (`POST|DELETE .../messages/{id}/pin`).
+- Two agent scopes: `messages:edit` (edit, pin, unpin) and `messages:delete`. Existing keys do not get them; re-issue a key that needs them.
+
 ## [0.7.2] - 2026-12-14
 
 ### Fixed
