@@ -32,6 +32,14 @@ pub async fn openapi_json() -> Json<serde_json::Value> {
             "get": op("List the caller's email accounts; never includes the password (human session only)", "email"),
             "post": op("Add an email account: verifies IMAP and SMTP over TLS, stores the config encrypted per user (human session only)", "email") },
         "/api/v1/email/accounts/{acc}": { "delete": op("Remove the caller's email account (human session only)", "email") },
+        "/api/v1/whatsapp/accounts": {
+            "get": op("List the caller's WhatsApp accounts (import or cloud); never includes secrets (human session only)", "whatsapp"),
+            "post": op("Add a WhatsApp account: kind import (chats from export files) or cloud (official Cloud API number, token verified, stored encrypted) (human session only)", "whatsapp") },
+        "/api/v1/whatsapp/accounts/{acc}": { "delete": op("Remove the caller's WhatsApp account and its stored chats (human session only)", "whatsapp") },
+        "/api/v1/whatsapp/accounts/{acc}/import": { "post": op("Merge a WhatsApp 'Export chat' text file into the account; re-importing adds only missing messages (human session only)", "whatsapp") },
+        "/api/v1/whatsapp/webhook/{owner}/{acc}": {
+            "get": op("Cloud API subscription handshake (public, verify token)", "whatsapp"),
+            "post": op("Cloud API incoming messages (public, X-Hub-Signature-256)", "whatsapp") },
         "/api/v1/providers/{id}/enable": { "post": op("Enable a registered provider (admin, human session only)", "providers") },
         "/api/v1/providers/{id}/disable": { "post": op("Disable a provider for the whole server; sessions are kept (admin, human session only)", "providers") },
         "/api/v1/health": { "get": { "summary": "Health check (no auth)", "tags": ["meta"],

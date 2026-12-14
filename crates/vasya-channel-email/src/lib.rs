@@ -279,6 +279,8 @@ impl ChannelProvider for EmailProvider {
                 chat_id: chat.clone(),
                 text,
                 timestamp: e.date,
+                sender: Some(e.from_name.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| e.from.clone())),
+                outgoing: e.from.eq_ignore_ascii_case(&cfg.email),
             });
         }
         Ok(out)
@@ -304,6 +306,8 @@ impl ChannelProvider for EmailProvider {
             chat_id: chat.clone(),
             text: Some(text),
             timestamp: chrono_now(),
+            sender: Some(cfg.email.clone()),
+            outgoing: true,
         })
     }
 }

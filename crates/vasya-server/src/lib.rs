@@ -30,6 +30,8 @@ pub mod policy;
 pub mod providers;
 pub mod rate_limit;
 pub mod routes;
+#[cfg(feature = "whatsapp")]
+pub mod whatsapp;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -63,6 +65,9 @@ pub struct ServerOptions {
     /// Mail transport override (tests); `None` uses real IMAP/SMTP over TLS.
     #[cfg(feature = "email")]
     pub mail_backend: Option<Arc<dyn vasya_channel_email::MailBackend>>,
+    /// WhatsApp Cloud API transport override (tests); `None` uses graph.facebook.com.
+    #[cfg(feature = "whatsapp")]
+    pub whatsapp_cloud: Option<Arc<dyn vasya_channel_whatsapp::CloudApi>>,
 }
 
 impl ServerOptions {
@@ -88,6 +93,8 @@ impl ServerOptions {
             graphql_playground: false,
             #[cfg(feature = "email")]
             mail_backend: None,
+            #[cfg(feature = "whatsapp")]
+            whatsapp_cloud: None,
         }
     }
 }
@@ -130,6 +137,38 @@ pub fn build_context(
         ))
     };
 
+    let events = Arc::new(BroadcastEventSink::new(options.events_capacity));
+
+    #[cfg(feature = "whatsapp")]
+    let whatsapp = {
+        let cloud = options
+            .whatsapp_cloud
+            .clone()
+            .unwrap_or_else(|| Arc::new(vasya_channel_whatsapp::GraphApi::new()));
+        let store = whatsapp::EncryptedStore::new(
+            options.data_dir.join("whatsapp"),
+            manager.master_key_provider(),
+        );
+        let provider = Arc::new(vasya_channel_whatsapp::WhatsAppProvider::new(
+            Arc::new(store),
+            cloud,
+        ));
+        let bus = events.clone();
+        provider.set_notifier(Arc::new(move |e: vasya_channel::ChannelEvent| {
+            use vasya_core::events::EventSink;
+            bus.emit(
+                "whatsapp:new-message",
+                serde_json::json!({
+                    "provider": "whatsapp",
+                    "accountId": e.account_id.0,
+                    "chatId": e.chat_id.map(|c| c.0),
+                    "message": e.payload,
+                }),
+            );
+        }));
+        provider
+    };
+
     // Cyclic: provider adapters call back into the context through a Weak.
     Ok(Arc::new_cyclic(|weak| ServerContext {
         manager,
@@ -141,6 +180,8 @@ pub fn build_context(
             );
             #[cfg(feature = "email")]
             registry.register(email.clone(), true);
+            #[cfg(feature = "whatsapp")]
+            registry.register(whatsapp.clone(), true);
             for id in &disabled_providers {
                 // Unknown ids (a provider compiled out of this build) are kept
                 // in the file but have nothing to switch off here.
@@ -150,7 +191,9 @@ pub fn build_context(
         },
         #[cfg(feature = "email")]
         email: Some(email),
-        events: Arc::new(BroadcastEventSink::new(options.events_capacity)),
+        #[cfg(feature = "whatsapp")]
+        whatsapp: Some(whatsapp),
+        events,
         auth: options.auth,
         admins: options.admins,
         accounts,
@@ -335,7 +378,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("data")).unwrap();
         std::fs::write(
             dir.path().join("data/providers.json"),
-            r#"{"disabled":["telegram","whatsapp"]}"#,
+            r#"{"disabled":["telegram","not-compiled-in"]}"#,
         )
         .unwrap();
         let manager = Arc::new(TelegramClientManager::with_key_provider(
@@ -1905,6 +1948,196 @@ mod tests {
             std::fs::create_dir_all(&bob_dir).unwrap();
             std::fs::copy(&src, bob_dir.join(format!("{id}.enc"))).unwrap();
             assert!(!store.delete("bob", &id).unwrap());
+        }
+    }
+    #[cfg(feature = "whatsapp")]
+    mod whatsapp_tests {
+        use super::*;
+        use async_trait::async_trait;
+        use vasya_channel_whatsapp::{CloudApi, CloudConfig};
+
+        struct FakeCloud;
+        #[async_trait]
+        impl CloudApi for FakeCloud {
+            async fn verify(&self, c: &CloudConfig) -> Result<(), String> {
+                if c.access_token == "bad" {
+                    Err("WhatsApp Cloud API error 401: invalid token".into())
+                } else {
+                    Ok(())
+                }
+            }
+            async fn send_text(&self, _: &CloudConfig, _: &str, _: &str) -> Result<String, String> {
+                Ok("wamid.OUT".into())
+            }
+        }
+
+        fn app() -> (tempfile::TempDir, axum::Router) {
+            let dir = tempfile::tempdir().unwrap();
+            let manager = Arc::new(TelegramClientManager::with_key_provider(
+                dir.path().join("sessions"),
+                1,
+                "hash".into(),
+                Arc::new(vasya_core::telegram::master_key::FileKeyProvider::new(
+                    dir.path().join("master.key"),
+                )),
+            ));
+            let mut options = ServerOptions::new(
+                AuthMode::EmbeddedLocal { token: "tok".into() },
+                dir.path().join("data"),
+            );
+            options.whatsapp_cloud = Some(Arc::new(FakeCloud));
+            (dir, build_router(build_context(manager, options).unwrap()))
+        }
+
+        fn req(method: &str, path: &str, body: Option<serde_json::Value>) -> Request<Body> {
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("Authorization", "Bearer tok")
+                .header("content-type", "application/json")
+                .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+                .unwrap()
+        }
+        fn anon(method: &str, path: &str, sig: Option<&str>, body: &str) -> Request<Body> {
+            let mut b = Request::builder().method(method).uri(path);
+            if let Some(s) = sig {
+                b = b.header("x-hub-signature-256", s);
+            }
+            b.body(Body::from(body.to_string())).unwrap()
+        }
+        fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+            let mut out = vec![];
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    out.extend(walk(&p));
+                } else {
+                    out.push(p);
+                }
+            }
+            out
+        }
+        async fn add(app: &axum::Router, body: serde_json::Value) -> serde_json::Value {
+            let res = app.clone().oneshot(req("POST", "/api/v1/whatsapp/accounts", Some(body))).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            body_json(res).await
+        }
+
+        #[tokio::test]
+        async fn import_flow_reads_through_generic_routes_and_is_encrypted_at_rest() {
+            let (dir, app) = app();
+            let acc = add(&app, serde_json::json!({"kind": "import", "label": "Phone", "me": "Me"})).await;
+            let id = acc["account_id"].as_str().unwrap().to_string();
+            assert_eq!(acc["kind"], "import");
+            let text = "12/03/2024, 14:05 - Ivan: secret-hello\n12/03/2024, 14:06 - Me: reply";
+            let res = app
+                .clone()
+                .oneshot(req(
+                    "POST",
+                    &format!("/api/v1/whatsapp/accounts/{id}/import"),
+                    Some(serde_json::json!({"text": text, "filename": "WhatsApp Chat with Ivan.txt"})),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let report = body_json(res).await;
+            assert_eq!((report["added"].as_u64(), report["title"].as_str()), (Some(2), Some("Ivan")));
+            let chat = report["chat_id"].as_str().unwrap().to_string();
+
+            for entry in walk(&dir.path().join("data/whatsapp")) {
+                let bytes = std::fs::read(&entry).unwrap();
+                assert!(!String::from_utf8_lossy(&bytes).contains("secret-hello"));
+            }
+
+            let base = format!("/api/v1/providers/whatsapp/accounts/{id}");
+            let res = app.clone().oneshot(req("GET", &format!("{base}/chats"), None)).await.unwrap();
+            assert_eq!(body_json(res).await[0]["title"], "Ivan");
+            let res = app.clone().oneshot(req("GET", &format!("{base}/chats/{chat}/messages"), None)).await.unwrap();
+            let msgs = body_json(res).await;
+            assert_eq!(msgs[0]["text"], "reply");
+            assert_eq!(msgs[0]["outgoing"], true);
+            assert_eq!(msgs[1]["sender"], "Ivan");
+
+            let res = app
+                .clone()
+                .oneshot(req("POST", &format!("{base}/chats/{chat}/messages"), Some(serde_json::json!({"text": "x"}))))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_IMPLEMENTED, "import accounts are read only");
+
+            let res = app.clone().oneshot(req("DELETE", &format!("/api/v1/whatsapp/accounts/{id}"), None)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let res = app.oneshot(req("GET", &format!("{base}/chats"), None)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        }
+
+        #[tokio::test]
+        async fn cloud_webhook_is_public_but_signed_and_secrets_stay_hidden() {
+            let (_dir, app) = app();
+            let bad = serde_json::json!({"kind":"cloud","label":"Biz","phone_number_id":"555","access_token":"bad","app_secret":"sec","verify_token":"vt"});
+            let res = app.clone().oneshot(req("POST", "/api/v1/whatsapp/accounts", Some(bad))).await.unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            let ok = serde_json::json!({"kind":"cloud","label":"Biz","phone_number_id":"555","access_token":"tok-secret","app_secret":"sec","verify_token":"vt"});
+            let acc = add(&app, ok).await;
+            assert!(!acc.to_string().contains("tok-secret"));
+            let hook = format!("/api/v1/{}", acc["webhook_path"].as_str().unwrap());
+
+            // Meta's handshake: no bearer token, plain-text challenge.
+            let res = app.clone().oneshot(anon("GET", &format!("{hook}?hub.mode=subscribe&hub.verify_token=vt&hub.challenge=12345"), None, "")).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(res.headers()["content-type"], "text/plain; charset=utf-8");
+            let res = app.clone().oneshot(anon("GET", &format!("{hook}?hub.mode=subscribe&hub.verify_token=nope&hub.challenge=1"), None, "")).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+            let body = r#"{"object":"whatsapp_business_account","entry":[{"changes":[{"value":{"metadata":{"phone_number_id":"555"},"messages":[{"from":"79001112233","id":"wamid.IN","timestamp":"1700000000","type":"text","text":{"body":"ping"}}]}}]}]}"#;
+            let res = app.clone().oneshot(anon("POST", &hook, None, body)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "unsigned delivery");
+            let res = app.clone().oneshot(anon("POST", &hook, Some("sha256=00"), body)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "wrong signature");
+            // Unknown owner path is a 404, not a file lookup.
+            let res = app.oneshot(anon("GET", "/api/v1/whatsapp/webhook/..%2F..%2Fx/abc?hub.mode=subscribe", None, "")).await.unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        }
+
+        #[tokio::test]
+        async fn agent_keys_cannot_manage_whatsapp_accounts() {
+            let (_dir, app) = app();
+            let body = serde_json::json!({ "name": "bot", "scopes": ["chats:read"] });
+            let res = app.clone().oneshot(req("POST", "/api/v1/agent-keys", Some(body))).await.unwrap();
+            let secret = body_json(res).await["secret"].as_str().unwrap().to_string();
+            for (m, p, b) in [
+                ("GET", "/api/v1/whatsapp/accounts", None),
+                ("POST", "/api/v1/whatsapp/accounts", Some(serde_json::json!({"kind":"import","label":"x"}))),
+                ("POST", "/api/v1/whatsapp/accounts/x/import", Some(serde_json::json!({"text":"x"}))),
+                ("DELETE", "/api/v1/whatsapp/accounts/x", None),
+            ] {
+                let mut r = req(m, p, b);
+                r.headers_mut().insert("Authorization", format!("Bearer {secret}").parse().unwrap());
+                let res = app.clone().oneshot(r).await.unwrap();
+                assert_eq!(res.status(), StatusCode::FORBIDDEN, "{m} {p}");
+            }
+        }
+
+        #[test]
+        fn store_isolates_owners_and_rejects_path_tricks() {
+            use vasya_channel_whatsapp::{AccountKind, AccountStore, WaAccount};
+            let dir = tempfile::tempdir().unwrap();
+            let keys = Arc::new(vasya_core::telegram::master_key::FileKeyProvider::new(dir.path().join("master.key")));
+            let store = crate::whatsapp::EncryptedStore::new(dir.path().join("whatsapp"), keys);
+            let a = WaAccount { label: "L".into(), me: None, kind: AccountKind::Import, chats: Default::default() };
+            let alice = vasya_channel_whatsapp::owner_key("alice");
+            let bob = vasya_channel_whatsapp::owner_key("bob");
+            let id = uuid::Uuid::new_v4().to_string();
+            store.save(&alice, &id, &a).unwrap();
+            assert!(store.load(&alice, &id).unwrap().is_some());
+            assert!(store.load(&bob, &id).unwrap().is_none());
+            assert!(store.load("../x", &id).is_err());
+            assert!(store.load(&alice, "../../etc/passwd").is_err());
+            let src = walk(&dir.path().join("whatsapp")).pop().unwrap();
+            let bob_dir = dir.path().join("whatsapp").join(&bob);
+            std::fs::create_dir_all(&bob_dir).unwrap();
+            std::fs::copy(&src, bob_dir.join(format!("{id}.enc"))).unwrap();
+            assert!(store.load(&bob, &id).is_err(), "ciphertext bound to its owner");
         }
     }
 }

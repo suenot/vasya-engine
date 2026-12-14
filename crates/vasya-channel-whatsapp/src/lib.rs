@@ -1,0 +1,629 @@
+//! WhatsApp behind the provider-neutral `ChannelProvider` trait.
+//!
+//! Two kinds of account exist today:
+//! * **import**: chats loaded from WhatsApp's "Export chat" files, read only;
+//! * **cloud**: one official Cloud API number. Incoming messages arrive on a
+//!   signed webhook, outgoing text goes through the Graph API. WhatsApp only
+//!   allows free-form text within 24 hours of the contact's last message;
+//!   outside that window `send` refuses with an explanation.
+//!
+//! A chat is one contact (imports: one export file). Accounts, with their
+//! secrets and messages, live in an [`AccountStore`] the server encrypts.
+
+mod cloud;
+mod model;
+mod parse;
+
+pub use cloud::{parse_webhook, verify_signature, CloudApi, GraphApi, Inbound};
+pub use model::{
+    AccountKind, AccountStore, CloudConfig, MemoryStore, StoredChat, StoredMessage, WaAccount,
+};
+pub use parse::{parse_export, title_from_filename, DateOrder, ParsedChat, ParsedMessage};
+
+use async_trait::async_trait;
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, RwLock};
+use vasya_channel::{
+    AccountId, Caller, Capabilities, ChannelEvent, ChannelProvider, Chat, ChatId, Message,
+    MessageId, Outgoing, Page, ProviderError, ProviderId,
+};
+
+pub const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CHATS: usize = 5000;
+const MAX_MESSAGES_PER_CHAT: usize = 200_000;
+const MAX_TEXT: usize = 64 * 1024;
+/// Free-form messages are allowed this long after the contact's last message.
+pub const WINDOW_SECS: i64 = 24 * 3600;
+
+/// Opaque storage key of a user: the real user id never reaches the disk layout.
+pub fn owner_key(user: &str) -> String {
+    hex(&Sha256::digest(user.as_bytes())[..16])
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn stable_id(chat: &str, m: &ParsedMessage, occurrence: usize) -> String {
+    let mut h = Sha256::new();
+    for part in [chat, &m.ts.to_string(), m.sender.as_deref().unwrap_or(""), &m.text] {
+        h.update(part.as_bytes());
+        h.update([0]);
+    }
+    h.update(occurrence.to_string().as_bytes());
+    format!("wa-{}", hex(&h.finalize()[..12]))
+}
+fn chat_key(title: &str) -> String {
+    let slug: String = title
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let slug: String = slug.chars().take(40).collect();
+    format!("{}-{}", if slug.is_empty() { "chat" } else { &slug }, hex(&Sha256::digest(title.to_lowercase().as_bytes())[..4]))
+}
+fn invalid(msg: &str) -> ProviderError {
+    ProviderError::InvalidInput(msg.into())
+}
+fn store_err(_: String) -> ProviderError {
+    ProviderError::Other("WhatsApp account storage failed".into())
+}
+fn clip(s: &str) -> String {
+    s.chars().take(MAX_TEXT).collect()
+}
+
+/// An account as shown to its owner (never a secret).
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct AccountInfo {
+    pub account_id: String,
+    pub label: String,
+    pub kind: &'static str,
+    pub chats: usize,
+    /// Path (after `/api/v1/`) to give Meta as the webhook callback, cloud accounts only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webhook_path: Option<String>,
+}
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ImportReport {
+    pub chat_id: String,
+    pub title: String,
+    pub parsed: usize,
+    pub added: usize,
+    pub skipped_lines: usize,
+}
+pub struct ImportRequest {
+    pub text: String,
+    pub title: String,
+    pub order: DateOrder,
+    pub utc_offset_minutes: i32,
+}
+
+pub type Notifier = Arc<dyn Fn(ChannelEvent) + Send + Sync>;
+type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+pub struct WhatsAppProvider {
+    store: Arc<dyn AccountStore>,
+    cloud: Arc<dyn CloudApi>,
+    /// Serializes read-modify-write of account files (webhook vs. sends vs. imports).
+    write_lock: tokio::sync::Mutex<()>,
+    notifier: RwLock<Option<Notifier>>,
+    clock: Clock,
+}
+
+impl WhatsAppProvider {
+    pub fn new(store: Arc<dyn AccountStore>, cloud: Arc<dyn CloudApi>) -> Self {
+        Self {
+            store,
+            cloud,
+            write_lock: tokio::sync::Mutex::new(()),
+            notifier: RwLock::new(None),
+            clock: Arc::new(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64
+            }),
+        }
+    }
+    pub fn with_clock(mut self, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+        self.clock = Arc::new(clock);
+        self
+    }
+    /// Called with every message that arrives on a webhook.
+    pub fn set_notifier(&self, n: Notifier) {
+        *self.notifier.write().unwrap() = Some(n);
+    }
+    fn now(&self) -> i64 {
+        (self.clock)()
+    }
+    fn notify(&self, e: ChannelEvent) {
+        if let Some(n) = self.notifier.read().unwrap().as_ref() {
+            n(e);
+        }
+    }
+    fn load(&self, owner: &str, id: &str) -> Result<WaAccount, ProviderError> {
+        uuid::Uuid::parse_str(id).map_err(|_| ProviderError::NotFound("WhatsApp account not found".into()))?;
+        self.store
+            .load(owner, id)
+            .map_err(store_err)?
+            .ok_or_else(|| ProviderError::NotFound("WhatsApp account not found".into()))
+    }
+    fn info(&self, id: &str, owner: &str, a: &WaAccount) -> AccountInfo {
+        AccountInfo {
+            account_id: id.to_string(),
+            label: a.label.clone(),
+            kind: a.kind.name(),
+            chats: a.chats.len(),
+            webhook_path: matches!(a.kind, AccountKind::Cloud(_))
+                .then(|| format!("whatsapp/webhook/{owner}/{id}")),
+        }
+    }
+
+    pub async fn add_import_account(
+        &self,
+        user: &str,
+        label: &str,
+        me: Option<String>,
+    ) -> Result<AccountInfo, ProviderError> {
+        let label = label.trim();
+        if label.is_empty() || label.len() > 100 || label.chars().any(char::is_control) {
+            return Err(invalid("invalid account label"));
+        }
+        let owner = owner_key(user);
+        let id = uuid::Uuid::new_v4().to_string();
+        let acct = WaAccount {
+            label: label.into(),
+            me: me.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()),
+            kind: AccountKind::Import,
+            chats: Default::default(),
+        };
+        let _g = self.write_lock.lock().await;
+        self.store.save(&owner, &id, &acct).map_err(store_err)?;
+        Ok(self.info(&id, &owner, &acct))
+    }
+
+    pub async fn add_cloud_account(
+        &self,
+        user: &str,
+        label: &str,
+        cfg: CloudConfig,
+    ) -> Result<AccountInfo, ProviderError> {
+        let label = label.trim();
+        let ok = |s: &str, max: usize| !s.is_empty() && s.len() <= max && !s.chars().any(char::is_control);
+        if !ok(label, 100)
+            || !ok(&cfg.phone_number_id, 40)
+            || !cfg.phone_number_id.bytes().all(|b| b.is_ascii_digit())
+            || !ok(&cfg.access_token, 1024)
+            || !ok(&cfg.app_secret, 256)
+            || !ok(&cfg.verify_token, 256)
+            || !ok(&cfg.api_version, 16)
+            || !cfg.api_version.starts_with('v')
+            || !cfg.api_version[1..].bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        {
+            return Err(invalid("invalid Cloud API settings"));
+        }
+        self.cloud.verify(&cfg).await.map_err(ProviderError::InvalidInput)?;
+        let owner = owner_key(user);
+        let id = uuid::Uuid::new_v4().to_string();
+        let acct = WaAccount {
+            label: label.into(),
+            me: None,
+            kind: AccountKind::Cloud(cfg),
+            chats: Default::default(),
+        };
+        let _g = self.write_lock.lock().await;
+        self.store.save(&owner, &id, &acct).map_err(store_err)?;
+        Ok(self.info(&id, &owner, &acct))
+    }
+
+    pub fn accounts(&self, user: &str) -> Result<Vec<AccountInfo>, ProviderError> {
+        let owner = owner_key(user);
+        let mut out = Vec::new();
+        for id in self.store.list(&owner).map_err(store_err)? {
+            if let Some(a) = self.store.load(&owner, &id).map_err(store_err)? {
+                out.push(self.info(&id, &owner, &a));
+            }
+        }
+        out.sort_by(|a, b| a.label.cmp(&b.label).then(a.account_id.cmp(&b.account_id)));
+        Ok(out)
+    }
+
+    pub async fn remove(&self, user: &str, id: &str) -> Result<(), ProviderError> {
+        uuid::Uuid::parse_str(id).map_err(|_| ProviderError::NotFound("WhatsApp account not found".into()))?;
+        let _g = self.write_lock.lock().await;
+        match self.store.delete(&owner_key(user), id).map_err(store_err)? {
+            true => Ok(()),
+            false => Err(ProviderError::NotFound("WhatsApp account not found".into())),
+        }
+    }
+
+    /// Merge an exported chat into the account. Re-importing the same file
+    /// (or an overlapping, newer export) adds only the missing messages.
+    pub async fn import_export(
+        &self,
+        user: &str,
+        account: &str,
+        req: ImportRequest,
+    ) -> Result<ImportReport, ProviderError> {
+        if req.text.len() > MAX_IMPORT_BYTES {
+            return Err(invalid("export file is too large"));
+        }
+        let title = req.title.trim().to_string();
+        if title.is_empty() || title.chars().count() > 120 || title.chars().any(char::is_control) {
+            return Err(invalid("invalid chat title"));
+        }
+        if !(-14 * 60..=14 * 60).contains(&req.utc_offset_minutes) {
+            return Err(invalid("invalid UTC offset"));
+        }
+        let parsed = parse_export(&req.text, req.order, req.utc_offset_minutes);
+        if parsed.messages.is_empty() {
+            return Err(invalid("no WhatsApp messages found in this file"));
+        }
+        let owner = owner_key(user);
+        let _g = self.write_lock.lock().await;
+        let mut acct = self.load(&owner, account)?;
+        let key = chat_key(&title);
+        if !acct.chats.contains_key(&key) && acct.chats.len() >= MAX_CHATS {
+            return Err(invalid("too many chats in this account"));
+        }
+        let me = acct.me.clone();
+        let chat = acct.chats.entry(key.clone()).or_default();
+        if chat.title.is_empty() {
+            chat.title = title.clone();
+        }
+        let known: std::collections::HashSet<String> = chat.messages.iter().map(|m| m.id.clone()).collect();
+        let mut seen: std::collections::HashMap<(i64, Option<String>, String), usize> = Default::default();
+        let mut added = 0;
+        for m in &parsed.messages {
+            let occ = seen.entry((m.ts, m.sender.clone(), m.text.clone())).or_insert(0);
+            let id = stable_id(&key, m, *occ);
+            *occ += 1;
+            if known.contains(&id) {
+                continue;
+            }
+            if chat.messages.len() >= MAX_MESSAGES_PER_CHAT {
+                return Err(invalid("too many messages in this chat"));
+            }
+            chat.messages.push(StoredMessage {
+                id,
+                ts: m.ts,
+                sender: m.sender.clone(),
+                outgoing: m.sender.is_some() && m.sender == me,
+                text: Some(clip(&m.text)),
+            });
+            added += 1;
+        }
+        chat.messages.sort_by_key(|m| m.ts);
+        self.store.save(&owner, account, &acct).map_err(store_err)?;
+        Ok(ImportReport {
+            chat_id: key,
+            title,
+            parsed: parsed.messages.len(),
+            added,
+            skipped_lines: parsed.skipped_lines,
+        })
+    }
+
+    /// Meta's subscription handshake (GET): returns the challenge to echo.
+    pub fn webhook_verify(
+        &self,
+        owner: &str,
+        account: &str,
+        mode: &str,
+        token: &str,
+        challenge: &str,
+    ) -> Result<String, ProviderError> {
+        let acct = self.load(owner, account)?;
+        let AccountKind::Cloud(cfg) = &acct.kind else {
+            return Err(ProviderError::NotFound("WhatsApp account not found".into()));
+        };
+        // Constant-time-ish compare is unnecessary for a one-shot handshake token,
+        // but avoid short-circuit on length leaks anyway.
+        let same = token.len() == cfg.verify_token.len()
+            && token.bytes().zip(cfg.verify_token.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
+        if mode != "subscribe" || !same {
+            return Err(ProviderError::Forbidden("webhook verification failed".into()));
+        }
+        Ok(challenge.to_string())
+    }
+
+    /// A signed webhook call (POST). Returns how many new messages were stored.
+    pub async fn webhook_receive(
+        &self,
+        owner: &str,
+        account: &str,
+        signature: &str,
+        body: &[u8],
+    ) -> Result<usize, ProviderError> {
+        let _g = self.write_lock.lock().await;
+        let mut acct = self.load(owner, account)?;
+        let AccountKind::Cloud(cfg) = acct.kind.clone() else {
+            return Err(ProviderError::NotFound("WhatsApp account not found".into()));
+        };
+        if !verify_signature(&cfg.app_secret, signature, body) {
+            return Err(ProviderError::Forbidden("bad webhook signature".into()));
+        }
+        let inbound = parse_webhook(body, &cfg.phone_number_id).map_err(ProviderError::InvalidInput)?;
+        let mut stored = Vec::new();
+        for m in inbound {
+            if !m.wa_id.bytes().all(|b| b.is_ascii_digit()) || m.wa_id.is_empty() || m.wa_id.len() > 20 {
+                continue;
+            }
+            if !acct.chats.contains_key(&m.wa_id) && acct.chats.len() >= MAX_CHATS {
+                continue;
+            }
+            let chat = acct.chats.entry(m.wa_id.clone()).or_default();
+            if let Some(name) = &m.name {
+                chat.title = name.clone();
+            } else if chat.title.is_empty() {
+                chat.title = m.wa_id.clone();
+            }
+            if chat.messages.iter().any(|x| x.id == m.id) || chat.messages.len() >= MAX_MESSAGES_PER_CHAT {
+                continue;
+            }
+            let msg = StoredMessage {
+                id: m.id.clone(),
+                ts: if m.ts > 0 { m.ts } else { self.now() },
+                sender: Some(m.name.clone().unwrap_or_else(|| m.wa_id.clone())),
+                outgoing: false,
+                text: Some(clip(&m.text)),
+            };
+            chat.messages.push(msg.clone());
+            chat.messages.sort_by_key(|x| x.ts);
+            stored.push((m.wa_id.clone(), msg));
+        }
+        if !stored.is_empty() {
+            self.store.save(owner, account, &acct).map_err(store_err)?;
+        }
+        let count = stored.len();
+        drop(_g);
+        for (chat, msg) in stored {
+            self.notify(ChannelEvent {
+                account_id: AccountId(account.to_string()),
+                chat_id: Some(ChatId(chat)),
+                kind: "message".into(),
+                payload: serde_json::json!({ "id": msg.id, "text": msg.text, "timestamp": msg.ts, "sender": msg.sender }),
+            });
+        }
+        Ok(count)
+    }
+}
+
+fn to_message(chat: &str, m: &StoredMessage) -> Message {
+    Message {
+        id: MessageId(m.id.clone()),
+        chat_id: ChatId(chat.to_string()),
+        text: m.text.clone(),
+        timestamp: m.ts,
+        sender: m.sender.clone(),
+        outgoing: m.outgoing,
+    }
+}
+
+#[async_trait]
+impl ChannelProvider for WhatsAppProvider {
+    fn id(&self) -> ProviderId {
+        "whatsapp".into()
+    }
+    fn capabilities(&self) -> Capabilities {
+        // Import accounts are read only; send and live updates need a cloud account.
+        Capabilities::HISTORY | Capabilities::SEND | Capabilities::LIVE_UPDATES
+    }
+    async fn list_accounts(&self, c: &Caller) -> Result<Vec<AccountId>, ProviderError> {
+        Ok(self.accounts(&c.user_id)?.into_iter().map(|a| AccountId(a.account_id)).collect())
+    }
+    async fn list_chats(&self, caller: &Caller, acct: &AccountId, page: Page) -> Result<Vec<Chat>, ProviderError> {
+        let a = self.load(&owner_key(&caller.user_id), &acct.0)?;
+        let mut chats: Vec<(&String, &StoredChat)> = a.chats.iter().collect();
+        // Most recent conversation first.
+        chats.sort_by_key(|(_, c)| std::cmp::Reverse(c.messages.last().map_or(0, |m| m.ts)));
+        let start = page
+            .offset_id
+            .as_deref()
+            .and_then(|o| chats.iter().position(|(k, _)| k.as_str() == o))
+            .map_or(0, |i| i + 1);
+        Ok(chats
+            .into_iter()
+            .skip(start)
+            .take(page.limit)
+            .map(|(k, c)| Chat {
+                id: ChatId(k.clone()),
+                title: if c.title.is_empty() { k.clone() } else { c.title.clone() },
+                username: None,
+            })
+            .collect())
+    }
+    async fn history(&self, caller: &Caller, acct: &AccountId, chat: &ChatId, page: Page) -> Result<Vec<Message>, ProviderError> {
+        let a = self.load(&owner_key(&caller.user_id), &acct.0)?;
+        let c = a.chats.get(&chat.0).ok_or_else(|| ProviderError::NotFound("chat not found".into()))?;
+        // Newest first; the offset is the id of the last message of the previous page.
+        let start = page
+            .offset_id
+            .as_deref()
+            .and_then(|o| c.messages.iter().rposition(|m| m.id == o))
+            .unwrap_or(c.messages.len());
+        Ok(c.messages[..start].iter().rev().take(page.limit).map(|m| to_message(&chat.0, m)).collect())
+    }
+    async fn send(&self, caller: &Caller, acct: &AccountId, chat: &ChatId, outgoing: Outgoing) -> Result<Message, ProviderError> {
+        let Outgoing::Text { text } = outgoing;
+        if text.trim().is_empty() || text.len() > 4096 {
+            return Err(invalid("message must be 1 to 4096 bytes of text"));
+        }
+        let owner = owner_key(&caller.user_id);
+        let _g = self.write_lock.lock().await;
+        let mut a = self.load(&owner, &acct.0)?;
+        let AccountKind::Cloud(cfg) = a.kind.clone() else {
+            return Err(ProviderError::Unsupported("this WhatsApp account is import-only; add a Cloud API number to send".into()));
+        };
+        if chat.0.is_empty() || chat.0.len() > 20 || !chat.0.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid("chat id must be the contact's phone number in international form, digits only"));
+        }
+        let now = self.now();
+        let last_in = a
+            .chats
+            .get(&chat.0)
+            .and_then(|c| c.messages.iter().rev().find(|m| !m.outgoing).map(|m| m.ts));
+        if !matches!(last_in, Some(t) if now - t <= WINDOW_SECS) {
+            return Err(invalid(
+                "outside WhatsApp's 24-hour window: the contact has not written in the last 24 hours, so only an approved template message can be sent",
+            ));
+        }
+        let wamid = self.cloud.send_text(&cfg, &chat.0, &text).await.map_err(ProviderError::Other)?;
+        let msg = StoredMessage {
+            id: wamid,
+            ts: now,
+            sender: None,
+            outgoing: true,
+            text: Some(text),
+        };
+        let out = to_message(&chat.0, &msg);
+        let c = a.chats.entry(chat.0.clone()).or_default();
+        c.messages.push(msg);
+        self.store.save(&owner, &acct.0, &a).map_err(store_err)?;
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct FakeCloud {
+        sent: Mutex<Vec<(String, String)>>,
+    }
+    #[async_trait]
+    impl CloudApi for FakeCloud {
+        async fn verify(&self, c: &CloudConfig) -> Result<(), String> {
+            if c.access_token == "bad" { Err("WhatsApp Cloud API error 401: invalid token".into()) } else { Ok(()) }
+        }
+        async fn send_text(&self, _: &CloudConfig, to: &str, text: &str) -> Result<String, String> {
+            self.sent.lock().unwrap().push((to.into(), text.into()));
+            Ok("wamid.SENT".into())
+        }
+    }
+    fn cfg() -> CloudConfig {
+        CloudConfig {
+            phone_number_id: "555".into(),
+            access_token: "tok".into(),
+            app_secret: "sec".into(),
+            verify_token: "vt".into(),
+            api_version: "v21.0".into(),
+        }
+    }
+    fn provider(now: i64) -> (WhatsAppProvider, Arc<FakeCloud>) {
+        let cloud = Arc::new(FakeCloud::default());
+        (WhatsAppProvider::new(Arc::new(MemoryStore::default()), cloud.clone()).with_clock(move || now), cloud)
+    }
+    fn page() -> Page {
+        Page { limit: 100, offset_id: None }
+    }
+    const EXPORT: &str = "12/03/2024, 14:05 - Ivan: hello
+12/03/2024, 14:06 - Me: hi
+12/03/2024, 14:06 - Me: hi
+";
+
+    #[tokio::test]
+    async fn import_is_idempotent_marks_outgoing_and_keeps_duplicates() {
+        let (p, _) = provider(0);
+        let a = p.add_import_account("u1", "Phone", Some("Me".into())).await.unwrap();
+        let req = || ImportRequest { text: EXPORT.into(), title: "Ivan".into(), order: DateOrder::Auto, utc_offset_minutes: 0 };
+        let r1 = p.import_export("u1", &a.account_id, req()).await.unwrap();
+        assert_eq!((r1.parsed, r1.added), (3, 3));
+        let r2 = p.import_export("u1", &a.account_id, req()).await.unwrap();
+        assert_eq!((r2.parsed, r2.added), (3, 0));
+        let c = Caller::new("u1");
+        let acct = AccountId(a.account_id.clone());
+        let chats = p.list_chats(&c, &acct, page()).await.unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].title, "Ivan");
+        let hist = p.history(&c, &acct, &chats[0].id, page()).await.unwrap();
+        assert_eq!(hist.len(), 3);
+        assert!(hist[0].outgoing && hist[1].outgoing && !hist[2].outgoing);
+        assert_eq!(hist[2].sender.as_deref(), Some("Ivan"));
+        // paging by offset
+        let first = p.history(&c, &acct, &chats[0].id, Page { limit: 2, offset_id: None }).await.unwrap();
+        let rest = p.history(&c, &acct, &chats[0].id, Page { limit: 2, offset_id: Some(first[1].id.0.clone()) }).await.unwrap();
+        assert_eq!((first.len(), rest.len()), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn another_user_cannot_read_an_account() {
+        let (p, _) = provider(0);
+        let a = p.add_import_account("u1", "Phone", None).await.unwrap();
+        let err = p.list_chats(&Caller::new("u2"), &AccountId(a.account_id), page()).await.unwrap_err();
+        assert!(matches!(err, ProviderError::NotFound(_)));
+        assert!(p.accounts("u2").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn import_only_account_cannot_send() {
+        let (p, _) = provider(0);
+        let a = p.add_import_account("u1", "Phone", None).await.unwrap();
+        let err = p.send(&Caller::new("u1"), &AccountId(a.account_id), &ChatId("7900".into()), Outgoing::Text { text: "x".into() }).await.unwrap_err();
+        assert!(matches!(err, ProviderError::Unsupported(_)));
+    }
+
+    #[tokio::test]
+    async fn cloud_account_rejects_bad_token_and_bad_input() {
+        let (p, _) = provider(0);
+        let mut bad = cfg();
+        bad.access_token = "bad".into();
+        assert!(matches!(p.add_cloud_account("u1", "Biz", bad).await, Err(ProviderError::InvalidInput(_))));
+        let mut worse = cfg();
+        worse.phone_number_id = "5 5".into();
+        assert!(p.add_cloud_account("u1", "Biz", worse).await.is_err());
+        let ok = p.add_cloud_account("u1", "Biz", cfg()).await.unwrap();
+        assert!(ok.webhook_path.unwrap().starts_with("whatsapp/webhook/"));
+    }
+
+    fn signed(body: &str) -> String {
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"sec").unwrap();
+        mac.update(body.as_bytes());
+        format!("sha256={}", hex(&mac.finalize().into_bytes()))
+    }
+    const HOOK: &str = r#"{"object":"whatsapp_business_account","entry":[{"changes":[{"value":{"metadata":{"phone_number_id":"555"},"contacts":[{"wa_id":"79001112233","profile":{"name":"Ivan"}}],"messages":[{"from":"79001112233","id":"wamid.IN","timestamp":"1000","type":"text","text":{"body":"ping"}}]}}]}]}"#;
+
+    #[tokio::test]
+    async fn webhook_stores_once_notifies_and_enforces_signature() {
+        let (p, cloud) = provider(1000 + 3600);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        p.set_notifier(Arc::new(move |e| sink.lock().unwrap().push(e)));
+        let a = p.add_cloud_account("u1", "Biz", cfg()).await.unwrap();
+        let owner = owner_key("u1");
+        // handshake
+        assert_eq!(p.webhook_verify(&owner, &a.account_id, "subscribe", "vt", "CH").unwrap(), "CH");
+        assert!(p.webhook_verify(&owner, &a.account_id, "subscribe", "nope", "CH").is_err());
+        // bad signature stores nothing
+        assert!(matches!(p.webhook_receive(&owner, &a.account_id, "sha256=00", HOOK.as_bytes()).await, Err(ProviderError::Forbidden(_))));
+        assert_eq!(p.webhook_receive(&owner, &a.account_id, &signed(HOOK), HOOK.as_bytes()).await.unwrap(), 1);
+        // replay of the same delivery is a no-op
+        assert_eq!(p.webhook_receive(&owner, &a.account_id, &signed(HOOK), HOOK.as_bytes()).await.unwrap(), 0);
+        assert_eq!(events.lock().unwrap().len(), 1);
+        // reply inside the 24h window goes out and is stored
+        let c = Caller::new("u1");
+        let acct = AccountId(a.account_id.clone());
+        let sent = p.send(&c, &acct, &ChatId("79001112233".into()), Outgoing::Text { text: "pong".into() }).await.unwrap();
+        assert!(sent.outgoing);
+        assert_eq!(cloud.sent.lock().unwrap().len(), 1);
+        let hist = p.history(&c, &acct, &ChatId("79001112233".into()), page()).await.unwrap();
+        assert_eq!(hist.len(), 2);
+        assert_eq!(p.list_chats(&c, &acct, page()).await.unwrap()[0].title, "Ivan");
+    }
+
+    #[tokio::test]
+    async fn send_outside_24h_window_is_refused() {
+        let (p, cloud) = provider(1000 + WINDOW_SECS + 1);
+        let a = p.add_cloud_account("u1", "Biz", cfg()).await.unwrap();
+        let owner = owner_key("u1");
+        p.webhook_receive(&owner, &a.account_id, &signed(HOOK), HOOK.as_bytes()).await.unwrap();
+        let err = p.send(&Caller::new("u1"), &AccountId(a.account_id), &ChatId("79001112233".into()), Outgoing::Text { text: "late".into() }).await.unwrap_err();
+        assert!(matches!(err, ProviderError::InvalidInput(m) if m.contains("24-hour")));
+        assert!(cloud.sent.lock().unwrap().is_empty());
+    }
+}

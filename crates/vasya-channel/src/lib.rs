@@ -122,6 +122,12 @@ pub struct Message {
     pub chat_id: ChatId,
     pub text: Option<String>,
     pub timestamp: i64,
+    /// Display name or address of the author, when the provider knows it.
+    #[serde(default)]
+    pub sender: Option<String>,
+    /// True for messages the account owner wrote.
+    #[serde(default)]
+    pub outgoing: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outgoing {

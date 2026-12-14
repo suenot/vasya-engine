@@ -33,6 +33,8 @@ pub mod stt;
 pub mod telegram_auth;
 pub mod telegram_creds;
 pub mod topics;
+#[cfg(feature = "whatsapp")]
+pub mod whatsapp;
 pub mod translation;
 
 /// Max raw media upload size.
@@ -269,6 +271,20 @@ pub fn api_router(ctx: Arc<ServerContext>) -> Router {
         )
         .route("/email/accounts/{acc}", delete(email::delete_account));
 
+    #[cfg(feature = "whatsapp")]
+    let protected = protected
+        .route(
+            "/whatsapp/accounts",
+            get(whatsapp::list_accounts)
+                .post(whatsapp::add_account)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route("/whatsapp/accounts/{acc}", delete(whatsapp::delete_account))
+        .route(
+            "/whatsapp/accounts/{acc}/import",
+            post(whatsapp::import_export).layer(DefaultBodyLimit::max(whatsapp::IMPORT_BODY_LIMIT)),
+        );
+
     let protected = protected
         // Layer order (inner→outer as added): idempotency → agent policy →
         // audit → auth. Audit records policy rejections and replays.
@@ -296,6 +312,18 @@ pub fn api_router(ctx: Arc<ServerContext>) -> Router {
         .route("/graphql/sdl", get(graphql_http::graphql_sdl))
         // Subscriptions: auth happens on connection_init, not headers
         .route("/graphql/ws", get(graphql_http::graphql_ws));
+
+    // The Cloud API webhook is called by Meta, not by a signed-in user: it
+    // authenticates by HMAC signature (POST) and verify token (GET) instead.
+    #[cfg(feature = "whatsapp")]
+    {
+        public = public.route(
+            "/whatsapp/webhook/{owner}/{acc}",
+            get(whatsapp::webhook_verify)
+                .post(whatsapp::webhook_receive)
+                .layer(DefaultBodyLimit::max(1024 * 1024)),
+        );
+    }
 
     if ctx.graphql_playground {
         public = public.route("/graphql/playground", get(graphql_http::graphql_playground));

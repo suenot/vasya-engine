@@ -26,6 +26,9 @@ pub struct ServerContext {
     /// Concrete email provider (account management); also registered in `providers`.
     #[cfg(feature = "email")]
     pub email: Option<Arc<vasya_channel_email::EmailProvider>>,
+    /// Concrete WhatsApp provider (accounts, imports, webhook); also registered in `providers`.
+    #[cfg(feature = "whatsapp")]
+    pub whatsapp: Option<Arc<vasya_channel_whatsapp::WhatsAppProvider>>,
     /// Event bus: every update pump publishes here. GraphQL subscriptions
     /// (task #5) and the /events SSE endpoint fan out from it.
     pub events: Arc<BroadcastEventSink>,

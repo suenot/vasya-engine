@@ -136,9 +136,9 @@ pub async fn agent_policy(
     // Credential management (per-user api_id/api_hash) is human-session-only;
     // agents log in with the resolved credentials but cannot change them.
     // (Note: /telegram/login/* stays agent-allowed via the scope map below.)
-    if segments.as_slice() == ["telegram", "credentials"] || segments.first() == Some(&"email") {
+    if segments.as_slice() == ["telegram", "credentials"] || matches!(segments.first(), Some(&"email") | Some(&"whatsapp")) {
         return Err(ApiError::Forbidden(
-            "Agent keys cannot manage email or Telegram credentials".into(),
+            "Agent keys cannot manage email, WhatsApp or Telegram credentials".into(),
         ));
     }
 

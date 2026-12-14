@@ -16,6 +16,7 @@ path = "src/main.rs"
 vasya-core = { path = "../vasya-core" }
 vasya-channel = { path = "../vasya-channel" }
 vasya-channel-email = { path = "../vasya-channel-email", optional = true }
+vasya-channel-whatsapp = { path = "../vasya-channel-whatsapp", optional = true }
 chacha20poly1305 = { version = "0.10", optional = true }
 async-trait = "0.1"
 
@@ -53,8 +54,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [features]
-default = ["email"]
+default = ["email", "whatsapp"]
 email = ["dep:vasya-channel-email", "dep:chacha20poly1305"]
+whatsapp = ["dep:vasya-channel-whatsapp", "dep:chacha20poly1305"]
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

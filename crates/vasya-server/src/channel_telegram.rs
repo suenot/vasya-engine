@@ -62,6 +62,8 @@ fn to_message(m: dto::Message) -> Message {
         chat_id: ChatId(m.chat_id.to_string()),
         text: m.text,
         timestamp: m.date,
+        sender: m.sender_name,
+        outgoing: m.is_outgoing,
     }
 }
 

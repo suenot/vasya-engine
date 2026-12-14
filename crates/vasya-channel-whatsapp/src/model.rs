@@ -1,0 +1,97 @@
+//! Stored shape of a WhatsApp account and where it is kept.
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+fn default_version() -> String {
+    "v21.0".into()
+}
+
+/// Credentials of one WhatsApp Business Cloud API number.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CloudConfig {
+    pub phone_number_id: String,
+    pub access_token: String,
+    /// Meta app secret: signs every webhook call (X-Hub-Signature-256).
+    pub app_secret: String,
+    /// Shared string Meta echoes back while you subscribe the webhook.
+    pub verify_token: String,
+    #[serde(default = "default_version")]
+    pub api_version: String,
+}
+impl std::fmt::Debug for CloudConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudConfig")
+            .field("phone_number_id", &self.phone_number_id)
+            .field("api_version", &self.api_version)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AccountKind {
+    /// Chats imported from "Export chat" files. Read only.
+    Import,
+    /// Official Cloud API number: webhook in, Graph API out.
+    Cloud(CloudConfig),
+}
+impl AccountKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Import => "import",
+            Self::Cloud(_) => "cloud",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredMessage {
+    pub id: String,
+    pub ts: i64,
+    pub sender: Option<String>,
+    pub outgoing: bool,
+    pub text: Option<String>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StoredChat {
+    pub title: String,
+    /// Oldest first.
+    pub messages: Vec<StoredMessage>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WaAccount {
+    pub label: String,
+    /// Sender name that is the account owner, so imported lines can be marked outgoing.
+    #[serde(default)]
+    pub me: Option<String>,
+    pub kind: AccountKind,
+    #[serde(default)]
+    pub chats: BTreeMap<String, StoredChat>,
+}
+
+/// Where accounts are kept. `owner` is an opaque key made by [`crate::owner_key`].
+/// The server supplies an encrypted store; tests use [`MemoryStore`].
+pub trait AccountStore: Send + Sync {
+    fn save(&self, owner: &str, id: &str, a: &WaAccount) -> Result<(), String>;
+    fn load(&self, owner: &str, id: &str) -> Result<Option<WaAccount>, String>;
+    fn list(&self, owner: &str) -> Result<Vec<String>, String>;
+    fn delete(&self, owner: &str, id: &str) -> Result<bool, String>;
+}
+
+#[derive(Default)]
+pub struct MemoryStore(std::sync::Mutex<BTreeMap<(String, String), WaAccount>>);
+impl AccountStore for MemoryStore {
+    fn save(&self, owner: &str, id: &str, a: &WaAccount) -> Result<(), String> {
+        self.0.lock().unwrap().insert((owner.into(), id.into()), a.clone());
+        Ok(())
+    }
+    fn load(&self, owner: &str, id: &str) -> Result<Option<WaAccount>, String> {
+        Ok(self.0.lock().unwrap().get(&(owner.to_string(), id.to_string())).cloned())
+    }
+    fn list(&self, owner: &str) -> Result<Vec<String>, String> {
+        Ok(self.0.lock().unwrap().keys().filter(|(o, _)| o == owner).map(|(_, i)| i.clone()).collect())
+    }
+    fn delete(&self, owner: &str, id: &str) -> Result<bool, String> {
+        Ok(self.0.lock().unwrap().remove(&(owner.to_string(), id.to_string())).is_some())
+    }
+}
