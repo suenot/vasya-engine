@@ -37,6 +37,8 @@ pub async fn openapi_json() -> Json<serde_json::Value> {
             "post": op("Add a WhatsApp account: kind import (chats from export files) or cloud (official Cloud API number, token verified, stored encrypted) (human session only)", "whatsapp") },
         "/api/v1/whatsapp/accounts/{acc}": { "delete": op("Remove the caller's WhatsApp account and its stored chats (human session only)", "whatsapp") },
         "/api/v1/whatsapp/accounts/{acc}/import": { "post": op("Merge a WhatsApp 'Export chat' text file into the account; re-importing adds only missing messages (human session only)", "whatsapp") },
+        "/api/v1/whatsapp/accounts/{acc}/pairing": { "get": op("Pairing state and QR text of a personal WhatsApp account (human session only)", "whatsapp") },
+        "/api/v1/whatsapp/personal/ingest/{owner}/{acc}": { "post": op("Personal-account sidecar pushes a received message (shared bearer token, not a user session)", "whatsapp") },
         "/api/v1/whatsapp/webhook/{owner}/{acc}": {
             "get": op("Cloud API subscription handshake (public, verify token)", "whatsapp"),
             "post": op("Cloud API incoming messages (public, X-Hub-Signature-256)", "whatsapp") },

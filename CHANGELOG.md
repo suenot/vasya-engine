@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-14
+
+### Added
+
+- Personal WhatsApp accounts (opt-in, tier 3), through a separate program, `sidecars/whatsapp-personal`. It links a number as a Web device with an unofficial library; that breaks WhatsApp's terms and the number can be banned, so it never runs inside vasya-server. The server accepts `{"kind":"personal","accept_tos_risk":true}` only when `VASYA_WA_PERSONAL_URL` and `VASYA_WA_PERSONAL_TOKEN` (24+ characters) are set and refuses otherwise.
+- `GET /api/v1/whatsapp/accounts/{acc}/pairing` returns the pairing state and the QR text to scan; messages the sidecar receives are pushed to `/api/v1/whatsapp/personal/ingest/{owner}/{acc}` (shared bearer token, constant-time compare) and show up in the generic chat routes and on the event bus.
+- Sending from a personal account goes through the same generic `POST .../messages` route.
+
+### Changed
+
+- Linked personal sessions are restarted when the server boots. Only messages received while connected are stored (no history sync). The sidecar's key files are SQLite, mode 0600 and not encrypted.
+
 ## [0.5.0] - 2026-12-14
 
 ### Added

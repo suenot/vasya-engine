@@ -13,7 +13,9 @@
 mod cloud;
 mod model;
 mod parse;
+pub mod bridge;
 
+pub use bridge::{HttpBridge, IngestMessage, Pairing, PersonalBridge};
 pub use cloud::{parse_webhook, verify_signature, CloudApi, GraphApi, Inbound};
 pub use model::{
     AccountKind, AccountStore, CloudConfig, MemoryStore, StoredChat, StoredMessage, WaAccount,
@@ -31,7 +33,7 @@ use vasya_channel::{
 pub const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CHATS: usize = 5000;
 const MAX_MESSAGES_PER_CHAT: usize = 200_000;
-const MAX_TEXT: usize = 64 * 1024;
+pub(crate) const MAX_TEXT: usize = 64 * 1024;
 /// Free-form messages are allowed this long after the contact's last message.
 pub const WINDOW_SECS: i64 = 24 * 3600;
 
@@ -74,6 +76,53 @@ fn clip(s: &str) -> String {
     s.chars().take(MAX_TEXT).collect()
 }
 
+/// Store one received (or own-device) message and tell the notifier. Returns true when it was new.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_incoming(
+    store: &Arc<dyn AccountStore>,
+    lock: &Arc<tokio::sync::Mutex<()>>,
+    notifier: &Arc<RwLock<Option<Notifier>>>,
+    owner: &str,
+    account: &str,
+    chat_id: &str,
+    title: Option<&str>,
+    msg: StoredMessage,
+) -> bool {
+    let _g = lock.lock().await;
+    let Ok(Some(mut acct)) = store.load(owner, account) else {
+        return false;
+    };
+    if !acct.chats.contains_key(chat_id) && acct.chats.len() >= MAX_CHATS {
+        return false;
+    }
+    let chat = acct.chats.entry(chat_id.to_string()).or_default();
+    if let Some(t) = title {
+        chat.title = t.to_string();
+    } else if chat.title.is_empty() {
+        chat.title = chat_id.to_string();
+    }
+    if chat.messages.iter().any(|x| x.id == msg.id) || chat.messages.len() >= MAX_MESSAGES_PER_CHAT {
+        return false;
+    }
+    chat.messages.push(msg.clone());
+    chat.messages.sort_by_key(|x| x.ts);
+    if store.save(owner, account, &acct).is_err() {
+        return false;
+    }
+    drop(_g);
+    if !msg.outgoing {
+        if let Some(n) = notifier.read().unwrap().as_ref() {
+            n(ChannelEvent {
+                account_id: AccountId(account.to_string()),
+                chat_id: Some(ChatId(chat_id.to_string())),
+                kind: "message".into(),
+                payload: serde_json::json!({ "id": msg.id, "text": msg.text, "timestamp": msg.ts, "sender": msg.sender }),
+            });
+        }
+    }
+    true
+}
+
 /// An account as shown to its owner (never a secret).
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct AccountInfo {
@@ -107,9 +156,10 @@ pub struct WhatsAppProvider {
     store: Arc<dyn AccountStore>,
     cloud: Arc<dyn CloudApi>,
     /// Serializes read-modify-write of account files (webhook vs. sends vs. imports).
-    write_lock: tokio::sync::Mutex<()>,
-    notifier: RwLock<Option<Notifier>>,
+    write_lock: Arc<tokio::sync::Mutex<()>>,
+    notifier: Arc<RwLock<Option<Notifier>>>,
     clock: Clock,
+    bridge: RwLock<Option<Arc<dyn PersonalBridge>>>,
 }
 
 impl WhatsAppProvider {
@@ -117,8 +167,9 @@ impl WhatsAppProvider {
         Self {
             store,
             cloud,
-            write_lock: tokio::sync::Mutex::new(()),
-            notifier: RwLock::new(None),
+            write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            notifier: Arc::new(RwLock::new(None)),
+            bridge: RwLock::new(None),
             clock: Arc::new(|| {
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -126,6 +177,18 @@ impl WhatsAppProvider {
                     .as_secs() as i64
             }),
         }
+    }
+    /// Connect the optional personal-account sidecar. Without it personal accounts are refused.
+    pub fn set_personal_bridge(&self, bridge: Arc<dyn PersonalBridge>) {
+        *self.bridge.write().unwrap() = Some(bridge);
+    }
+    fn bridge(&self) -> Result<Arc<dyn PersonalBridge>, ProviderError> {
+        self.bridge.read().unwrap().clone().ok_or_else(|| {
+            ProviderError::Unsupported("personal WhatsApp accounts need the whatsapp-personal sidecar; it is not configured on this server".into())
+        })
+    }
+    fn session(owner: &str, account: &str) -> String {
+        format!("{owner}/{account}")
     }
     pub fn with_clock(mut self, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
         self.clock = Arc::new(clock);
@@ -232,11 +295,92 @@ impl WhatsAppProvider {
 
     pub async fn remove(&self, user: &str, id: &str) -> Result<(), ProviderError> {
         uuid::Uuid::parse_str(id).map_err(|_| ProviderError::NotFound("WhatsApp account not found".into()))?;
+        let owner = owner_key(user);
+        if matches!(self.store.load(&owner, id).map_err(store_err)?, Some(WaAccount { kind: AccountKind::Personal, .. })) {
+            if let Ok(bridge) = self.bridge() {
+                let _ = bridge.remove(&Self::session(&owner, id)).await;
+            }
+        }
         let _g = self.write_lock.lock().await;
-        match self.store.delete(&owner_key(user), id).map_err(store_err)? {
+        match self.store.delete(&owner, id).map_err(store_err)? {
             true => Ok(()),
             false => Err(ProviderError::NotFound("WhatsApp account not found".into())),
         }
+    }
+
+    /// Link a personal account through the sidecar. `accept_tos_risk` must be true: the
+    /// unofficial client breaks WhatsApp's terms and the number can be banned.
+    pub async fn add_personal_account(
+        &self,
+        user: &str,
+        label: &str,
+        accept_tos_risk: bool,
+    ) -> Result<AccountInfo, ProviderError> {
+        if !accept_tos_risk {
+            return Err(invalid("linking a personal account breaks WhatsApp's terms of service and the number can be banned; set accept_tos_risk to true to continue"));
+        }
+        let bridge = self.bridge()?;
+        let label = label.trim();
+        if label.is_empty() || label.len() > 100 || label.chars().any(char::is_control) {
+            return Err(invalid("invalid account label"));
+        }
+        let owner = owner_key(user);
+        let id = uuid::Uuid::new_v4().to_string();
+        let acct = WaAccount { label: label.into(), me: None, kind: AccountKind::Personal, chats: Default::default() };
+        let _g = self.write_lock.lock().await;
+        self.store.save(&owner, &id, &acct).map_err(store_err)?;
+        if let Err(e) = bridge.start(&Self::session(&owner, &id)).await {
+            let _ = self.store.delete(&owner, &id);
+            return Err(ProviderError::Other(e));
+        }
+        Ok(self.info(&id, &owner, &acct))
+    }
+
+    /// Pairing state (and the QR text while waiting) of a personal account.
+    pub async fn pairing(&self, user: &str, account: &str) -> Result<Pairing, ProviderError> {
+        let owner = owner_key(user);
+        let a = self.load(&owner, account)?;
+        if !matches!(a.kind, AccountKind::Personal) {
+            return Err(invalid("only personal accounts pair with a QR code"));
+        }
+        let bridge = self.bridge()?;
+        let session = Self::session(&owner, account);
+        bridge.start(&session).await.map_err(ProviderError::Other)?;
+        bridge.state(&session).await.map_err(ProviderError::Other)
+    }
+
+    /// Restart the sidecar session of every personal account (call once at boot; best effort).
+    pub async fn start_personal_sessions(&self) {
+        let Ok(bridge) = self.bridge() else { return };
+        let Ok(owners) = self.store.owners() else { return };
+        for owner in owners {
+            let Ok(ids) = self.store.list(&owner) else { continue };
+            for id in ids {
+                if matches!(self.store.load(&owner, &id), Ok(Some(WaAccount { kind: AccountKind::Personal, .. }))) {
+                    let _ = bridge.start(&Self::session(&owner, &id)).await;
+                }
+            }
+        }
+    }
+
+    /// A message pushed by the sidecar (the server checks its bearer token first).
+    pub async fn personal_ingest(&self, owner: &str, account: &str, m: IngestMessage) -> Result<(), ProviderError> {
+        let a = self.load(owner, account)?;
+        if !matches!(a.kind, AccountKind::Personal) {
+            return Err(ProviderError::NotFound("WhatsApp account not found".into()));
+        }
+        if m.id.is_empty() || m.id.len() > 128 || m.chat.is_empty() || m.chat.len() > 128 || m.chat.chars().any(char::is_control) {
+            return Err(invalid("invalid message"));
+        }
+        let msg = StoredMessage {
+            id: m.id,
+            ts: if m.ts > 0 { m.ts } else { self.now() },
+            sender: m.sender,
+            outgoing: m.outgoing,
+            text: Some(clip(&m.text)),
+        };
+        record_incoming(&self.store, &self.write_lock, &self.notifier, owner, account, &m.chat, m.title.as_deref(), msg).await;
+        Ok(())
     }
 
     /// Merge an exported chat into the account. Re-importing the same file
@@ -454,6 +598,19 @@ impl ChannelProvider for WhatsAppProvider {
         let owner = owner_key(&caller.user_id);
         let _g = self.write_lock.lock().await;
         let mut a = self.load(&owner, &acct.0)?;
+        if matches!(a.kind, AccountKind::Personal) {
+            drop(_g);
+            let bridge = self.bridge()?;
+            let to = bridge::jid_of(&chat.0);
+            if to.len() > 128 || to.chars().any(char::is_control) {
+                return Err(invalid("invalid chat id"));
+            }
+            let wamid = bridge.send(&Self::session(&owner, &acct.0), &to, &text).await.map_err(ProviderError::Other)?;
+            let msg = StoredMessage { id: wamid, ts: self.now(), sender: None, outgoing: true, text: Some(text) };
+            let out = to_message(&chat.0, &msg);
+            record_incoming(&self.store, &self.write_lock, &self.notifier, &owner, &acct.0, &chat.0, None, msg).await;
+            return Ok(out);
+        }
         let AccountKind::Cloud(cfg) = a.kind.clone() else {
             return Err(ProviderError::Unsupported("this WhatsApp account is import-only; add a Cloud API number to send".into()));
         };
@@ -614,6 +771,74 @@ mod tests {
         let hist = p.history(&c, &acct, &ChatId("79001112233".into()), page()).await.unwrap();
         assert_eq!(hist.len(), 2);
         assert_eq!(p.list_chats(&c, &acct, page()).await.unwrap()[0].title, "Ivan");
+    }
+
+    #[derive(Default)]
+    struct FakeBridge {
+        started: Mutex<Vec<String>>,
+        removed: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl PersonalBridge for FakeBridge {
+        async fn start(&self, s: &str) -> Result<(), String> {
+            self.started.lock().unwrap().push(s.into());
+            Ok(())
+        }
+        async fn state(&self, _: &str) -> Result<Pairing, String> {
+            Ok(Pairing { state: "waiting_qr".into(), qr: Some("2@abc".into()) })
+        }
+        async fn send(&self, _: &str, to: &str, _: &str) -> Result<String, String> {
+            assert!(to.ends_with("@s.whatsapp.net"));
+            Ok("wamid.P".into())
+        }
+        async fn remove(&self, s: &str) -> Result<(), String> {
+            self.removed.lock().unwrap().push(s.into());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn personal_account_needs_risk_ack_and_bridge_then_ingests_sends_and_removes() {
+        let (p, _) = provider(1000);
+        // no sidecar configured
+        assert!(matches!(p.add_personal_account("u1", "Mine", true).await, Err(ProviderError::Unsupported(_))));
+        let bridge = Arc::new(FakeBridge::default());
+        p.set_personal_bridge(bridge.clone());
+        // no acknowledgement of the ToS risk
+        let err = p.add_personal_account("u1", "Mine", false).await.unwrap_err();
+        assert!(matches!(err, ProviderError::InvalidInput(m) if m.contains("terms of service")));
+        let a = p.add_personal_account("u1", "Mine", true).await.unwrap();
+        assert_eq!(a.kind, "personal");
+        let owner = owner_key("u1");
+        assert_eq!(bridge.started.lock().unwrap()[0], format!("{owner}/{}", a.account_id));
+        let pairing = p.pairing("u1", &a.account_id).await.unwrap();
+        assert_eq!((pairing.state.as_str(), pairing.qr.as_deref()), ("waiting_qr", Some("2@abc")));
+        // pairing only for personal accounts
+        let imp = p.add_import_account("u1", "Imp", None).await.unwrap();
+        assert!(p.pairing("u1", &imp.account_id).await.is_err());
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        p.set_notifier(Arc::new(move |e| sink.lock().unwrap().push(e)));
+        let m = |id: &str, out: bool| IngestMessage { id: id.into(), chat: "79001112233".into(), title: Some("Ivan".into()), sender: Some("Ivan".into()), outgoing: out, text: "yo".into(), ts: 0 };
+        p.personal_ingest(&owner, &a.account_id, m("A", false)).await.unwrap();
+        p.personal_ingest(&owner, &a.account_id, m("A", false)).await.unwrap(); // duplicate
+        p.personal_ingest(&owner, &a.account_id, m("B", true)).await.unwrap();
+        assert_eq!(events.lock().unwrap().len(), 1, "only incoming messages notify, once");
+        // ingest into someone else's or a non-personal account is refused
+        assert!(p.personal_ingest(&owner, &imp.account_id, m("C", false)).await.is_err());
+        assert!(p.personal_ingest(&owner_key("u2"), &a.account_id, m("C", false)).await.is_err());
+
+        let c = Caller::new("u1");
+        let acct = AccountId(a.account_id.clone());
+        let hist = p.history(&c, &acct, &ChatId("79001112233".into()), page()).await.unwrap();
+        assert_eq!(hist.len(), 2);
+        let sent = p.send(&c, &acct, &ChatId("79001112233".into()), Outgoing::Text { text: "hello".into() }).await.unwrap();
+        assert_eq!(sent.id.0, "wamid.P");
+        assert_eq!(p.history(&c, &acct, &ChatId("79001112233".into()), page()).await.unwrap().len(), 3);
+
+        p.remove("u1", &a.account_id).await.unwrap();
+        assert_eq!(bridge.removed.lock().unwrap()[0], format!("{owner}/{}", a.account_id));
     }
 
     #[tokio::test]

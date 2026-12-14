@@ -31,6 +31,9 @@ pub const IMPORT_BODY_LIMIT: usize = MAX_IMPORT_BYTES + 1024 * 1024;
 pub enum AddAccount {
     /// Chats loaded from "Export chat" files. `me` is your own name in those files.
     Import { label: String, me: Option<String> },
+    /// A personal number linked as a WhatsApp Web device through the sidecar.
+    /// Breaks WhatsApp's terms; `accept_tos_risk` must be true.
+    Personal { label: String, accept_tos_risk: Option<bool> },
     /// One official Cloud API number.
     Cloud {
         label: String,
@@ -57,6 +60,9 @@ pub async fn add_account(
     let p = provider(&ctx)?;
     match req {
         AddAccount::Import { label, me } => p.add_import_account(&user.0, &label, me).await,
+        AddAccount::Personal { label, accept_tos_risk } => {
+            p.add_personal_account(&user.0, &label, accept_tos_risk.unwrap_or(false)).await
+        }
         AddAccount::Cloud {
             label,
             phone_number_id,
@@ -196,4 +202,39 @@ pub async fn webhook_receive(
         .await
         .map_err(provider_error)?;
     Ok(Json(serde_json::json!({ "stored": stored })))
+}
+
+pub async fn pairing(
+    State(ctx): State<Arc<ServerContext>>,
+    Extension(user): Extension<UserId>,
+    Path(acc): Path<String>,
+) -> Result<Json<vasya_channel_whatsapp::Pairing>, ApiError> {
+    provider(&ctx)?.pairing(&user.0, &acc).await.map(Json).map_err(provider_error)
+}
+
+/// Sidecar-only: pushes one message of a linked personal account. Authenticated
+/// by the shared bearer token (constant-time compare), never by a user session.
+pub async fn personal_ingest(
+    State(ctx): State<Arc<ServerContext>>,
+    Path((owner, acc)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(m): Json<vasya_channel_whatsapp::IngestMessage>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !valid_owner(&owner) {
+        return Err(ApiError::NotFound("not found".into()));
+    }
+    let want = ctx.whatsapp_personal_token.as_deref().unwrap_or("");
+    let got = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .unwrap_or("");
+    let same = !want.is_empty()
+        && got.len() == want.len()
+        && got.bytes().zip(want.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
+    if !same {
+        return Err(ApiError::Unauthorized);
+    }
+    provider(&ctx)?.personal_ingest(&owner, &acc, m).await.map_err(provider_error)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }

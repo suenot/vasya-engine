@@ -3430,7 +3430,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vasya-channel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bitflags",
@@ -3441,7 +3441,7 @@ dependencies = [
 
 [[package]]
 name = "vasya-channel-email"
-version = "0.4.0"
+version = "0.6.0"
 dependencies = [
  "async-imap",
  "async-trait",
@@ -3460,7 +3460,7 @@ dependencies = [
 
 [[package]]
 name = "vasya-channel-whatsapp"
-version = "0.4.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "hmac",

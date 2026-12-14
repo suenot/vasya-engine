@@ -34,12 +34,17 @@ pub enum AccountKind {
     Import,
     /// Official Cloud API number: webhook in, Graph API out.
     Cloud(CloudConfig),
+    /// A personal account linked as a WhatsApp Web device (unofficial client;
+    /// breaks WhatsApp's terms and can get the number banned). Needs the
+    /// `personal` build feature. The session keys live in their own file.
+    Personal,
 }
 impl AccountKind {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Import => "import",
             Self::Cloud(_) => "cloud",
+            Self::Personal => "personal",
         }
     }
 }
@@ -76,6 +81,10 @@ pub trait AccountStore: Send + Sync {
     fn load(&self, owner: &str, id: &str) -> Result<Option<WaAccount>, String>;
     fn list(&self, owner: &str) -> Result<Vec<String>, String>;
     fn delete(&self, owner: &str, id: &str) -> Result<bool, String>;
+    /// Every owner key that has accounts (used to restart linked sessions at boot).
+    fn owners(&self) -> Result<Vec<String>, String> {
+        Ok(vec![])
+    }
 }
 
 #[derive(Default)]
@@ -93,5 +102,11 @@ impl AccountStore for MemoryStore {
     }
     fn delete(&self, owner: &str, id: &str) -> Result<bool, String> {
         Ok(self.0.lock().unwrap().remove(&(owner.to_string(), id.to_string())).is_some())
+    }
+    fn owners(&self) -> Result<Vec<String>, String> {
+        let mut v: Vec<String> = self.0.lock().unwrap().keys().map(|(o, _)| o.clone()).collect();
+        v.sort();
+        v.dedup();
+        Ok(v)
     }
 }

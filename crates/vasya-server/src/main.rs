@@ -105,10 +105,30 @@ async fn main() -> Result<()> {
         options.admins = vasya_server::auth::AdminPolicy::jwt(admins);
     }
 
+    // Optional personal WhatsApp accounts through the separate sidecar program.
+    // Both variables must be set; the token must be at least 24 characters.
+    if let (Ok(url), Ok(token)) = (
+        std::env::var("VASYA_WA_PERSONAL_URL"),
+        std::env::var("VASYA_WA_PERSONAL_TOKEN"),
+    ) {
+        if token.len() >= 24 {
+            options.whatsapp_personal = Some((
+                std::sync::Arc::new(vasya_channel_whatsapp::HttpBridge::new(&url, &token)),
+                token,
+            ));
+            tracing::warn!("Personal WhatsApp sidecar enabled: linked personal accounts break WhatsApp's terms and can be banned");
+        } else {
+            tracing::error!("VASYA_WA_PERSONAL_TOKEN must be at least 24 characters; personal WhatsApp stays off");
+        }
+    }
+
     let ctx = build_context(manager, options)?;
 
     let loaded = start_existing_sessions(&ctx).await?;
     tracing::info!(count = loaded.len(), "Sessions loaded from disk");
+    if let Some(w) = &ctx.whatsapp {
+        w.start_personal_sessions().await;
+    }
 
     let mut app = build_router(ctx.clone());
     if let Ok(origin) = std::env::var("VASYA_CORS_ORIGIN") {

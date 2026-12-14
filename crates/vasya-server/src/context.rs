@@ -29,6 +29,9 @@ pub struct ServerContext {
     /// Concrete WhatsApp provider (accounts, imports, webhook); also registered in `providers`.
     #[cfg(feature = "whatsapp")]
     pub whatsapp: Option<Arc<vasya_channel_whatsapp::WhatsAppProvider>>,
+    /// Bearer token the personal-account sidecar must present when it pushes messages.
+    #[cfg(feature = "whatsapp")]
+    pub whatsapp_personal_token: Option<String>,
     /// Event bus: every update pump publishes here. GraphQL subscriptions
     /// (task #5) and the /events SSE endpoint fan out from it.
     pub events: Arc<BroadcastEventSink>,

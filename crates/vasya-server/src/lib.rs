@@ -1,5 +1,5 @@
 // The hand-built OpenAPI document is one deep serde_json::json! literal.
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 //! vasya-server — Telegram session host as a library.
 //!
@@ -68,6 +68,9 @@ pub struct ServerOptions {
     /// WhatsApp Cloud API transport override (tests); `None` uses graph.facebook.com.
     #[cfg(feature = "whatsapp")]
     pub whatsapp_cloud: Option<Arc<dyn vasya_channel_whatsapp::CloudApi>>,
+    /// Optional personal-account sidecar: (bridge, bearer token it also uses to push messages back).
+    #[cfg(feature = "whatsapp")]
+    pub whatsapp_personal: Option<(Arc<dyn vasya_channel_whatsapp::PersonalBridge>, String)>,
 }
 
 impl ServerOptions {
@@ -95,6 +98,8 @@ impl ServerOptions {
             mail_backend: None,
             #[cfg(feature = "whatsapp")]
             whatsapp_cloud: None,
+            #[cfg(feature = "whatsapp")]
+            whatsapp_personal: None,
         }
     }
 }
@@ -153,6 +158,9 @@ pub fn build_context(
             Arc::new(store),
             cloud,
         ));
+        if let Some((bridge, _)) = &options.whatsapp_personal {
+            provider.set_personal_bridge(bridge.clone());
+        }
         let bus = events.clone();
         provider.set_notifier(Arc::new(move |e: vasya_channel::ChannelEvent| {
             use vasya_core::events::EventSink;
@@ -193,6 +201,8 @@ pub fn build_context(
         email: Some(email),
         #[cfg(feature = "whatsapp")]
         whatsapp: Some(whatsapp),
+        #[cfg(feature = "whatsapp")]
+        whatsapp_personal_token: options.whatsapp_personal.as_ref().map(|(_, t)| t.clone()),
         events,
         auth: options.auth,
         admins: options.admins,
@@ -2116,6 +2126,69 @@ mod tests {
                 let res = app.clone().oneshot(r).await.unwrap();
                 assert_eq!(res.status(), StatusCode::FORBIDDEN, "{m} {p}");
             }
+        }
+
+        #[derive(Default)]
+        struct FakeBridge;
+        #[async_trait]
+        impl vasya_channel_whatsapp::PersonalBridge for FakeBridge {
+            async fn start(&self, _: &str) -> Result<(), String> { Ok(()) }
+            async fn state(&self, _: &str) -> Result<vasya_channel_whatsapp::Pairing, String> {
+                Ok(vasya_channel_whatsapp::Pairing { state: "waiting_qr".into(), qr: Some("2@qr".into()) })
+            }
+            async fn send(&self, _: &str, _: &str, _: &str) -> Result<String, String> { Ok("wamid.P".into()) }
+            async fn remove(&self, _: &str) -> Result<(), String> { Ok(()) }
+        }
+
+        #[tokio::test]
+        async fn personal_account_is_refused_without_sidecar_and_works_with_one() {
+            // no sidecar: refused even with the acknowledgement
+            let (_d, app0) = app();
+            let res = app0.oneshot(req("POST", "/api/v1/whatsapp/accounts", Some(serde_json::json!({"kind":"personal","label":"Me","accept_tos_risk":true})))).await.unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_IMPLEMENTED);
+
+            let dir = tempfile::tempdir().unwrap();
+            let manager = Arc::new(TelegramClientManager::with_key_provider(
+                dir.path().join("sessions"), 1, "hash".into(),
+                Arc::new(vasya_core::telegram::master_key::FileKeyProvider::new(dir.path().join("master.key"))),
+            ));
+            let mut options = ServerOptions::new(AuthMode::EmbeddedLocal { token: "tok".into() }, dir.path().join("data"));
+            options.whatsapp_cloud = Some(Arc::new(FakeCloud));
+            options.whatsapp_personal = Some((Arc::new(FakeBridge), "sidecar-token-0123456789abcdef".into()));
+            let app = build_router(build_context(manager, options).unwrap());
+
+            // the acknowledgement is mandatory
+            let res = app.clone().oneshot(req("POST", "/api/v1/whatsapp/accounts", Some(serde_json::json!({"kind":"personal","label":"Me"})))).await.unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            let acc = add(&app, serde_json::json!({"kind":"personal","label":"Me","accept_tos_risk":true})).await;
+            let id = acc["account_id"].as_str().unwrap().to_string();
+            let res = app.clone().oneshot(req("GET", &format!("/api/v1/whatsapp/accounts/{id}/pairing"), None)).await.unwrap();
+            assert_eq!(body_json(res).await["qr"], "2@qr");
+
+            // the sidecar pushes a message: wrong token is refused, right token stores it
+            let owner = vasya_channel_whatsapp::owner_key("local");
+            let _ = owner;
+            let list = body_json(app.clone().oneshot(req("GET", "/api/v1/whatsapp/accounts", None)).await.unwrap()).await;
+            assert_eq!(list[0]["kind"], "personal");
+            let hook = |token: &str, owner: &str| {
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/whatsapp/personal/ingest/{owner}/{id}"))
+                    .header("content-type", "application/json")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(Body::from(serde_json::json!({"id":"M1","chat":"79001112233","title":"Ivan","sender":"Ivan","outgoing":false,"text":"hi"}).to_string()))
+                    .unwrap()
+            };
+            // find the owner key the server derived for the embedded user via the webhook path of a cloud account
+            let cloud = add(&app, serde_json::json!({"kind":"cloud","label":"B","phone_number_id":"1","access_token":"t","app_secret":"s","verify_token":"v"})).await;
+            let path = cloud["webhook_path"].as_str().unwrap();
+            let owner = path.split('/').nth(2).unwrap().to_string();
+            let res = app.clone().oneshot(hook("wrong-token", &owner)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+            let res = app.clone().oneshot(hook("sidecar-token-0123456789abcdef", &owner)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let res = app.clone().oneshot(req("GET", &format!("/api/v1/providers/whatsapp/accounts/{id}/chats/79001112233/messages"), None)).await.unwrap();
+            assert_eq!(body_json(res).await[0]["text"], "hi");
         }
 
         #[test]

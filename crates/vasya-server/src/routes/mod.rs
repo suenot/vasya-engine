@@ -280,6 +280,7 @@ pub fn api_router(ctx: Arc<ServerContext>) -> Router {
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route("/whatsapp/accounts/{acc}", delete(whatsapp::delete_account))
+        .route("/whatsapp/accounts/{acc}/pairing", get(whatsapp::pairing))
         .route(
             "/whatsapp/accounts/{acc}/import",
             post(whatsapp::import_export).layer(DefaultBodyLimit::max(whatsapp::IMPORT_BODY_LIMIT)),
@@ -322,6 +323,14 @@ pub fn api_router(ctx: Arc<ServerContext>) -> Router {
             get(whatsapp::webhook_verify)
                 .post(whatsapp::webhook_receive)
                 .layer(DefaultBodyLimit::max(1024 * 1024)),
+        );
+    }
+
+    #[cfg(feature = "whatsapp")]
+    {
+        public = public.route(
+            "/whatsapp/personal/ingest/{owner}/{acc}",
+            post(whatsapp::personal_ingest).layer(DefaultBodyLimit::max(256 * 1024)),
         );
     }
 

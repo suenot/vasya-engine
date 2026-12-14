@@ -123,6 +123,21 @@ impl AccountStore for EncryptedStore {
         Ok(out)
     }
 
+    fn owners(&self) -> Result<Vec<String>, String> {
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(_) => return Err("could not list owners".into()),
+        };
+        let mut out: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|n| valid_owner(n))
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
     fn delete(&self, owner: &str, id: &str) -> Result<bool, String> {
         match std::fs::remove_file(self.path(owner, id)?) {
             Ok(()) => Ok(true),
