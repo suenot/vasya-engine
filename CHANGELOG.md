@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-16
+
+### Changed
+
+- The sidecar logs how long uploading and sending a file took (sidecar 0.4.1), to find out why a photo can take half a minute to go out.
+
 ## [0.11.0] - 2026-12-16
 
 ### Added

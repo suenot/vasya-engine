@@ -519,6 +519,7 @@ async fn send_media(State(app): State<Shared>, Path((owner, account)): Path<(Str
         ("document", MediaType::Document)
     };
     let bytes = body.to_vec();
+    let started = std::time::Instant::now();
     let upload = live.client.upload(bytes.clone(), media_type, UploadOptions::default()).await.or_else(|e| fail(StatusCode::BAD_GATEWAY, format!("upload failed: {e}")))?;
     let message = match kind {
         "image" => {
@@ -543,8 +544,10 @@ async fn send_media(State(app): State<Shared>, Path((owner, account)): Path<(Str
             whatsapp_rust::media::document_message(upload, o)
         }
     };
+    let uploaded = started.elapsed();
     let sent = live.client.send_message(jid, message).await.or_else(|e| fail(StatusCode::BAD_GATEWAY, format!("send failed: {e}")))?;
     let id = sent.message_id.to_string();
+    log::info!("file sent: {kind}, {} bytes, upload {:.1}s, send {:.1}s", bytes.len(), uploaded.as_secs_f32(), (started.elapsed() - uploaded).as_secs_f32());
     // Keep our own copy so the sent file shows in the conversation like a received one.
     if safe_id(&id) {
         let path = media_path(&app, &owner, &account, &id);
