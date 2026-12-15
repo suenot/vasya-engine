@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-16
+
+### Fixed
+
+- Sending a file no longer fails with "client is not connected" when the WhatsApp link drops and reconnects (keepalive timeout, 503): the sidecar (0.4.2) waits for the session, retries the upload up to 3 times and repeats a send that never left. This is also the likely source of the half-minute delay before a photo went out.
+
 ## [0.11.1] - 2026-12-16
 
 ### Changed

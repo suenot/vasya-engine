@@ -520,7 +520,22 @@ async fn send_media(State(app): State<Shared>, Path((owner, account)): Path<(Str
     };
     let bytes = body.to_vec();
     let started = std::time::Instant::now();
-    let upload = live.client.upload(bytes.clone(), media_type, UploadOptions::default()).await.or_else(|e| fail(StatusCode::BAD_GATEWAY, format!("upload failed: {e}")))?;
+    // The link to WhatsApp drops now and then (keepalive timeout, 503) and a send during the
+    // reconnect used to fail with "client is not connected": wait for the session and retry.
+    let mut upload = None;
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        let _ = live.client.wait_for_session_ready(std::time::Duration::from_secs(40)).await;
+        match live.client.upload(bytes.clone(), media_type, UploadOptions::default()).await {
+            Ok(u) => { upload = Some(u); break; }
+            Err(e) => {
+                last_err = e.to_string();
+                log::warn!("file upload attempt {} failed: {last_err}", attempt + 1);
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        }
+    }
+    let Some(upload) = upload else { return fail(StatusCode::BAD_GATEWAY, format!("upload failed: {last_err}")) };
     let message = match kind {
         "image" => {
             let mut o = ImageOptions::default().with_mimetype(mime.clone());
@@ -545,7 +560,17 @@ async fn send_media(State(app): State<Shared>, Path((owner, account)): Path<(Str
         }
     };
     let uploaded = started.elapsed();
-    let sent = live.client.send_message(jid, message).await.or_else(|e| fail(StatusCode::BAD_GATEWAY, format!("send failed: {e}")))?;
+    let _ = live.client.wait_for_session_ready(std::time::Duration::from_secs(40)).await;
+    let sent = match live.client.send_message(jid.clone(), message.clone()).await {
+        Ok(s) => s,
+        // Only a send that never left (link down) is repeated, so nothing is delivered twice.
+        Err(e) if e.to_string().contains("not connected") => {
+            log::warn!("file send hit a dropped link, retrying: {e}");
+            let _ = live.client.wait_for_session_ready(std::time::Duration::from_secs(40)).await;
+            live.client.send_message(jid, message).await.or_else(|e| fail(StatusCode::BAD_GATEWAY, format!("send failed: {e}")))?
+        }
+        Err(e) => return fail(StatusCode::BAD_GATEWAY, format!("send failed: {e}")),
+    };
     let id = sent.message_id.to_string();
     log::info!("file sent: {kind}, {} bytes, upload {:.1}s, send {:.1}s", bytes.len(), uploaded.as_secs_f32(), (started.elapsed() - uploaded).as_secs_f32());
     // Keep our own copy so the sent file shows in the conversation like a received one.
