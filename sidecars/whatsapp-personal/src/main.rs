@@ -26,6 +26,8 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use whatsapp_rust::prelude::*;
+use wacore::download::Downloadable;
+use wacore::proto_helpers::MessageExt;
 
 #[derive(Clone, Serialize)]
 struct Pairing {
@@ -97,6 +99,109 @@ struct Ingest {
     outgoing: bool,
     text: String,
     ts: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media: Option<IngestMedia>,
+    /// Only set the chat title (group subjects come from the group list, not from messages).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    rename: bool,
+}
+
+#[derive(Serialize, Clone)]
+struct IngestMedia {
+    kind: &'static str,
+    mime: Option<String>,
+    name: Option<String>,
+    size: Option<u64>,
+}
+
+/// Largest attachment kept (declared size); bigger ones stay on WhatsApp's servers.
+const MAX_MEDIA_BYTES: u64 = 40 * 1024 * 1024;
+
+struct Picked<'a> {
+    meta: IngestMedia,
+    source: &'a dyn Downloadable,
+}
+
+/// The downloadable attachment of a message, if any (wrappers such as view-once are unwrapped).
+fn pick_media(message: &waproto::whatsapp::Message) -> Option<Picked<'_>> {
+    let b = message.get_base_message();
+    if let Some(x) = b.image_message.as_option() {
+        return Some(Picked { meta: IngestMedia { kind: "image", mime: x.mimetype.clone(), name: None, size: x.file_length }, source: x });
+    }
+    if let Some(x) = b.video_message.as_option() {
+        return Some(Picked { meta: IngestMedia { kind: "video", mime: x.mimetype.clone(), name: None, size: x.file_length }, source: x });
+    }
+    if let Some(x) = b.ptv_message.as_option() {
+        return Some(Picked { meta: IngestMedia { kind: "video", mime: x.mimetype.clone(), name: None, size: x.file_length }, source: x });
+    }
+    if let Some(x) = b.audio_message.as_option() {
+        let kind = if x.ptt.unwrap_or(false) { "voice" } else { "audio" };
+        return Some(Picked { meta: IngestMedia { kind, mime: x.mimetype.clone(), name: None, size: x.file_length }, source: x });
+    }
+    if let Some(x) = b.document_message.as_option() {
+        return Some(Picked { meta: IngestMedia { kind: "document", mime: x.mimetype.clone(), name: x.file_name.clone(), size: x.file_length }, source: x });
+    }
+    if let Some(x) = b.sticker_message.as_option() {
+        return Some(Picked { meta: IngestMedia { kind: "sticker", mime: x.mimetype.clone(), name: None, size: x.file_length }, source: x });
+    }
+    None
+}
+
+/// Message ids become file names: accept only plain ones.
+fn safe_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn media_path(app: &App, owner: &str, account: &str, id: &str) -> PathBuf {
+    app.dir.join("media").join(owner).join(account).join(id)
+}
+
+/// Download one attachment and keep it (with its mime type) for the server to fetch later.
+async fn save_media(app: &Shared, client: &Client, owner: &str, account: &str, id: &str, picked: &Picked<'_>) {
+    if !safe_id(id) || picked.meta.size.unwrap_or(0) > MAX_MEDIA_BYTES {
+        return;
+    }
+    let path = media_path(app, owner, account, id);
+    if path.exists() {
+        return;
+    }
+    match client.download(picked.source, Default::default()).await {
+        Ok(bytes) => {
+            if let Some(dir) = path.parent() {
+                if std::fs::create_dir_all(dir).is_err() {
+                    return;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+            let mime = picked.meta.mime.clone().unwrap_or_else(|| "application/octet-stream".into());
+            let _ = std::fs::write(path.with_extension("mime"), mime);
+            if std::fs::write(&path, bytes).is_err() {
+                log::warn!("could not store media {id}");
+            }
+        }
+        Err(e) => log::debug!("media {id} not downloaded: {e}"),
+    }
+}
+
+/// Group subjects: history sync names few groups, so ask WhatsApp for the group list.
+async fn push_group_titles(app: &Shared, owner: &str, account: &str, client: &Client) {
+    match client.groups().list_participating().await {
+        Ok(groups) => {
+            let mut named = 0;
+            for g in groups {
+                let Some(subject) = g.subject.filter(|s| !s.is_empty()) else { continue };
+                let body = Ingest { id: "rename".into(), chat: g.id.to_string(), title: Some(subject), sender: None, outgoing: false, text: String::new(), ts: 0, media: None, rename: true };
+                post_ingest(app, owner, account, &body).await;
+                named += 1;
+            }
+            log::info!("group titles pushed: {named}");
+        }
+        Err(e) => log::warn!("could not list groups: {e}"),
+    }
 }
 
 async fn post_ingest(app: &Shared, owner: &str, account: &str, body: &Ingest) {
@@ -109,7 +214,7 @@ async fn post_ingest(app: &Shared, owner: &str, account: &str, body: &Ingest) {
 /// Newest messages kept per chat from a history sync; older ones stay on the phone.
 const HISTORY_PER_CHAT: usize = 50;
 
-async fn ingest_history(app: &Shared, owner: &str, account: &str, sync: &waproto::whatsapp::HistorySync) {
+async fn ingest_history(app: &Shared, owner: &str, account: &str, client: &Client, sync: &waproto::whatsapp::HistorySync) {
     let names: HashMap<String, String> = sync
         .pushnames
         .iter()
@@ -127,11 +232,21 @@ async fn ingest_history(app: &Shared, owner: &str, account: &str, sync: &waproto
             .or_else(|| names.get(&conv.id).cloned())
             .filter(|t| !t.is_empty());
         let mut rows: Vec<Ingest> = Vec::new();
+        let mut attachments: HashMap<String, &waproto::whatsapp::Message> = HashMap::new();
         for hm in &conv.messages {
             let Some(m) = hm.message.as_option() else { continue };
             let Some(content) = m.message.as_option() else { continue };
             let (Some(id), outgoing) = (m.key.id.clone(), m.key.from_me.unwrap_or(false)) else { continue };
-            let text = content.text_content().map(str::to_string).unwrap_or_else(|| "[media]".into());
+            let picked = pick_media(content);
+            let text = content
+                .text_content()
+                .or_else(|| content.get_caption())
+                .map(str::to_string)
+                .unwrap_or_else(|| if picked.is_some() { String::new() } else { "[media]".into() });
+            let media = picked.as_ref().map(|p| p.meta.clone());
+            if picked.is_some() {
+                attachments.insert(id.clone(), content);
+            }
             let sender = if outgoing {
                 None
             } else if group {
@@ -140,7 +255,7 @@ async fn ingest_history(app: &Shared, owner: &str, account: &str, sync: &waproto
                 title.clone().or_else(|| Some(chat.clone()))
             };
             let ts = m.message_timestamp.unwrap_or(0) as i64;
-            rows.push(Ingest { id, chat: chat.clone(), title: title.clone(), sender, outgoing, text, ts });
+            rows.push(Ingest { id, chat: chat.clone(), title: title.clone(), sender, outgoing, text, ts, media, rename: false });
         }
         rows.sort_by_key(|r| r.ts);
         let skip = rows.len().saturating_sub(HISTORY_PER_CHAT);
@@ -148,8 +263,17 @@ async fn ingest_history(app: &Shared, owner: &str, account: &str, sync: &waproto
             post_ingest(app, owner, account, row).await;
             sent += 1;
         }
+        // Attachments after the text, so chats show up at once and pictures fill in as they arrive.
+        for row in rows.iter().skip(skip).rev() {
+            if let Some(content) = attachments.get(&row.id) {
+                if let Some(picked) = pick_media(content) {
+                    save_media(app, client, owner, account, &row.id, &picked).await;
+                }
+            }
+        }
     }
     log::info!("history sync: pushed {sent} messages from {} chats", sync.conversations.len());
+    push_group_titles(app, owner, account, client).await;
 }
 
 async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), String> {
@@ -178,6 +302,7 @@ async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), S
     let (s_qr, s_ok, s_out) = (state.clone(), state.clone(), state.clone());
     let (a2, owner2, account2) = (app.clone(), owner.to_string(), account.to_string());
     let (a3, owner3, account3) = (app.clone(), owner.to_string(), account.to_string());
+    let (a4, owner4, account4) = (app.clone(), owner.to_string(), account.to_string());
     let bot = Bot::builder()
         .with_backend(store)
         // How the device is listed under Linked devices on the phone. The library default is
@@ -194,10 +319,16 @@ async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), S
                 *s.lock().unwrap() = Pairing { state: "waiting_qr", qr: Some(code) };
             }
         })
-        .on_connected(move |_c| {
+        .on_connected(move |c| {
             let s = s_ok.clone();
+            let (app, owner, account) = (a4.clone(), owner4.clone(), account4.clone());
             async move {
                 *s.lock().unwrap() = Pairing { state: "connected", qr: None };
+                // Name the groups already known to the server (earlier history had no subjects).
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    push_group_titles(&app, &owner, &account, &c).await;
+                });
             }
         })
         .on_logged_out(move |_i| {
@@ -213,7 +344,14 @@ async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), S
                 if info.is_status_stanza {
                     return;
                 }
-                let text = ctx.message.text_content().map(str::to_string).unwrap_or_else(|| "[media]".into());
+                let picked = pick_media(&ctx.message);
+                let text = ctx
+                    .message
+                    .text_content()
+                    .or_else(|| ctx.message.get_caption())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| if picked.is_some() { String::new() } else { "[media]".into() });
+                let media = picked.as_ref().map(|p| p.meta.clone());
                 let chat = chat_id_of(&info.source.chat.to_string());
                 let outgoing = info.source.is_from_me;
                 let push = info.push_name.to_string();
@@ -225,16 +363,19 @@ async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), S
                     Some(chat_id_of(&info.source.sender.to_string()))
                 };
                 let title = (!outgoing && !info.source.is_group && !push.is_empty()).then_some(push);
-                let body = Ingest { id: info.id.to_string(), chat, title, sender, outgoing, text, ts: 0 };
+                let body = Ingest { id: info.id.to_string(), chat, title, sender, outgoing, text, ts: 0, media, rename: false };
                 post_ingest(&app, &owner, &account, &body).await;
+                if let Some(picked) = &picked {
+                    save_media(&app, &ctx.client, &owner, &account, &body.id, picked).await;
+                }
             }
         })
-        .on_event_for(&[EventKind::HistorySync], move |event, _client| {
+        .on_event_for(&[EventKind::HistorySync], move |event, client| {
             let (app, owner, account) = (a3.clone(), owner3.clone(), account3.clone());
             async move {
                 if let Event::HistorySync(h) = &*event {
                     if let Some(sync) = h.get() {
-                        ingest_history(&app, &owner, &account, sync).await;
+                        ingest_history(&app, &owner, &account, &client, sync).await;
                     }
                 }
             }
@@ -288,6 +429,19 @@ async fn send(State(app): State<Shared>, Path((owner, account)): Path<(String, S
     Ok(Json(json!({ "message_id": sent.message_id.to_string() })))
 }
 
+/// An attachment saved earlier, for the server to pass on.
+async fn media(State(app): State<Shared>, Path((owner, account, id)): Path<(String, String, String)>) -> Response {
+    if key_of(&owner, &account).is_err() || !safe_id(&id) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid media id" }))).into_response();
+    }
+    let path = media_path(&app, &owner, &account, &id);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "media not available" }))).into_response();
+    };
+    let mime = std::fs::read_to_string(path.with_extension("mime")).unwrap_or_else(|_| "application/octet-stream".into());
+    ([(header::CONTENT_TYPE, mime)], bytes).into_response()
+}
+
 async fn remove(State(app): State<Shared>, Path((owner, account)): Path<(String, String)>) -> ApiResult<Json<Value>> {
     let key = key_of(&owner, &account)?;
     let live = app.live.lock().await.remove(&key);
@@ -296,6 +450,7 @@ async fn remove(State(app): State<Shared>, Path((owner, account)): Path<(String,
             let _ = h.shutdown().await;
         }
     }
+    let _ = std::fs::remove_dir_all(app.dir.join("media").join(&owner).join(&account));
     let path = app.dir.join(&owner).join(format!("{account}.db"));
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.clone().into_os_string();
@@ -326,6 +481,7 @@ async fn main() {
         .route("/sessions/{owner}/{account}/start", post(start))
         .route("/sessions/{owner}/{account}", get(state).delete(remove))
         .route("/sessions/{owner}/{account}/send", post(send))
+        .route("/sessions/{owner}/{account}/media/{id}", get(media))
         .layer(middleware::from_fn_with_state(app.clone(), auth))
         .with_state(app);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));

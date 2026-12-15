@@ -281,6 +281,7 @@ impl ChannelProvider for EmailProvider {
                 timestamp: e.date,
                 sender: Some(e.from_name.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| e.from.clone())),
                 outgoing: e.from.eq_ignore_ascii_case(&cfg.email),
+                media: None,
             });
         }
         Ok(out)
@@ -308,6 +309,7 @@ impl ChannelProvider for EmailProvider {
             timestamp: chrono_now(),
             sender: Some(cfg.email.clone()),
             outgoing: true,
+            media: None,
         })
     }
 }

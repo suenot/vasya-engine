@@ -204,6 +204,22 @@ pub async fn webhook_receive(
     Ok(Json(serde_json::json!({ "stored": stored })))
 }
 
+/// The saved attachment of a message of a personal account (human session only).
+pub async fn media(
+    State(ctx): State<Arc<ServerContext>>,
+    Extension(user): Extension<UserId>,
+    Path((acc, message)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let (bytes, mime) = provider(&ctx)?.personal_media(&user.0, &acc, &message).await.map_err(provider_error)?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, mime),
+            (axum::http::header::CACHE_CONTROL, "private, max-age=86400".to_string()),
+        ],
+        bytes,
+    ))
+}
+
 pub async fn pairing(
     State(ctx): State<Arc<ServerContext>>,
     Extension(user): Extension<UserId>,

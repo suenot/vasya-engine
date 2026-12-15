@@ -56,6 +56,9 @@ pub struct StoredMessage {
     pub sender: Option<String>,
     pub outgoing: bool,
     pub text: Option<String>,
+    /// Attachment description; the bytes stay with the sidecar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<vasya_channel::MediaRef>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StoredChat {

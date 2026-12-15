@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-16
+
+### Added
+
+- **WhatsApp attachments.** Photos, videos, voice notes, audio, documents and stickers of a linked personal number are now downloaded by the sidecar (up to 40 MB each, kept on the sidecar's own disk) and shown on the message (`media`: kind, mime, name, size). The app fetches the bytes from `GET /api/v1/whatsapp/accounts/{acc}/messages/{msg}/media` (human session only; only ids the account really has an attachment for are passed to the sidecar). Captions become the message text. Only attachments that arrive from now on, or in the history sync of a fresh link, can be downloaded.
+- **Group names.** WhatsApp sends few group subjects with the history, so groups showed up as raw ids. The sidecar now asks for the group list when it connects and after each history sync, and renames the chats the server already has (a title-only push: `rename`; it never creates an empty chat).
+
+### Changed
+
+- Sidecar 0.2.0. `vasya_channel::Message` has an optional `media` field (absent for Telegram and email).
+
 ## [0.8.2] - 2026-12-15
 
 ### Fixed

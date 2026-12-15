@@ -1,6 +1,6 @@
 [package]
 name = "vasya-whatsapp-personal"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
 license = "Unlicense"
 description = "Optional sidecar: links a personal WhatsApp number as a Web device for vasya-server. Breaks WhatsApp's terms; can get the number banned."

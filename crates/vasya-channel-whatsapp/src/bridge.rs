@@ -30,6 +30,10 @@ pub trait PersonalBridge: Send + Sync {
     async fn send(&self, session: &str, to: &str, text: &str) -> Result<String, String>;
     /// Stop the session and delete its keys.
     async fn remove(&self, session: &str) -> Result<(), String>;
+    /// An attachment the sidecar saved: its bytes and mime type.
+    async fn media(&self, _session: &str, _message_id: &str) -> Result<(Vec<u8>, String), String> {
+        Err("this sidecar does not keep attachments".into())
+    }
 }
 
 pub struct HttpBridge {
@@ -83,6 +87,26 @@ impl PersonalBridge for HttpBridge {
     async fn remove(&self, session: &str) -> Result<(), String> {
         self.call(reqwest::Method::DELETE, &format!("/sessions/{session}"), None).await.map(|_| ())
     }
+    async fn media(&self, session: &str, message_id: &str) -> Result<(Vec<u8>, String), String> {
+        let resp = self
+            .http
+            .get(format!("{}/sessions/{session}/media/{message_id}", self.base))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|e| format!("personal WhatsApp sidecar unreachable: {}", e.without_url()))?;
+        if !resp.status().is_success() {
+            return Err(format!("attachment not available ({})", resp.status().as_u16()));
+        }
+        let mime = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let bytes = resp.bytes().await.map_err(|e| format!("attachment download failed: {}", e.without_url()))?;
+        Ok((bytes.to_vec(), mime))
+    }
 }
 
 /// One message the sidecar pushes to the server.
@@ -97,6 +121,11 @@ pub struct IngestMessage {
     /// Unix seconds; the server clock is used when 0.
     #[serde(default)]
     pub ts: i64,
+    #[serde(default)]
+    pub media: Option<vasya_channel::MediaRef>,
+    /// Only set the chat's title; `id` and `text` are ignored.
+    #[serde(default)]
+    pub rename: bool,
 }
 
 /// Chat id used in our store: the phone number for direct chats, the full JID otherwise.

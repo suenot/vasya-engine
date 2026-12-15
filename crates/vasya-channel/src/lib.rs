@@ -128,6 +128,21 @@ pub struct Message {
     /// True for messages the account owner wrote.
     #[serde(default)]
     pub outgoing: bool,
+    /// An attachment, when the provider kept one (fetch it from the provider's media route).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaRef>,
+}
+/// What an attachment is, without its bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaRef {
+    /// image, video, audio, voice, document or sticker.
+    pub kind: String,
+    #[serde(default)]
+    pub mime: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub size: Option<u64>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outgoing {
