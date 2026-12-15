@@ -388,6 +388,35 @@ impl WhatsAppProvider {
             .map_err(ProviderError::NotFound)
     }
 
+    /// Send a file to a chat of a personal account (the sidecar uploads it to WhatsApp).
+    pub async fn personal_send_media(&self, user: &str, account: &str, chat: &str, bytes: Vec<u8>, mime: &str, name: Option<&str>, caption: Option<&str>) -> Result<Message, ProviderError> {
+        const MAX_SEND_BYTES: usize = 40 * 1024 * 1024;
+        if bytes.is_empty() || bytes.len() > MAX_SEND_BYTES {
+            return Err(invalid("a file must be 1 byte to 40 MB"));
+        }
+        let owner = owner_key(user);
+        let a = self.load(&owner, account)?;
+        if !matches!(a.kind, AccountKind::Personal) {
+            return Err(ProviderError::Unsupported("files can only be sent from a linked personal WhatsApp number".into()));
+        }
+        let to = bridge::jid_of(chat);
+        if to.len() > 128 || to.chars().any(char::is_control) {
+            return Err(invalid("invalid chat id"));
+        }
+        let caption = caption.map(str::trim).filter(|c| !c.is_empty()).map(clip);
+        let size = bytes.len() as u64;
+        let bridge = self.bridge()?;
+        let (id, kind) = bridge
+            .send_media(&Self::session(&owner, account), &to, bytes, mime, name, caption.as_deref())
+            .await
+            .map_err(ProviderError::Other)?;
+        let media = vasya_channel::MediaRef { kind, mime: Some(mime.to_string()), name: name.map(str::to_string), size: Some(size) };
+        let msg = StoredMessage { id, ts: self.now(), sender: None, outgoing: true, text: Some(caption.unwrap_or_default()), media: Some(media), sender_id: None };
+        let out = to_message(chat, &msg);
+        record_incoming(&self.store, &self.write_lock, &self.notifier, &owner, account, chat, None, msg).await;
+        Ok(out)
+    }
+
     /// The profile picture of a chat or of a sender in one of this account's chats.
     pub async fn personal_avatar(&self, user: &str, account: &str, jid: &str) -> Result<(Vec<u8>, String), ProviderError> {
         let owner = owner_key(user);
@@ -937,6 +966,10 @@ mod tests {
         p.personal_ingest(&owner, &a.account_id, member).await.unwrap();
         let team = p.history(&Caller::new("u1"), &AccountId(a.account_id.clone()), &ChatId("120363@g.us".into()), page()).await.unwrap();
         assert!(team.iter().all(|m| m.sender_id.as_deref() == Some("5550001")), "the author's earlier message learns the id");
+        // Files: only personal numbers send them, and the sidecar must support it.
+        assert!(matches!(p.personal_send_media("u1", &imp.account_id, "79001112233", vec![1], "image/png", None, None).await, Err(ProviderError::Unsupported(_))));
+        assert!(matches!(p.personal_send_media("u1", &a.account_id, "79001112233", vec![], "image/png", None, None).await, Err(ProviderError::InvalidInput(_))));
+        assert!(matches!(p.personal_send_media("u1", &a.account_id, "79001112233", vec![1], "image/png", None, None).await, Err(ProviderError::Other(m)) if m.contains("cannot send files")));
         // A two-person group names its only other member: stored names learn the id from the hint.
         let bob = IngestMessage { id: "B1".into(), chat: "777@g.us".into(), title: Some("Duo".into()), sender: Some("Bob".into()), outgoing: false, text: "hey".into(), ts: 0, media: None, rename: false, sender_id: None };
         p.personal_ingest(&owner, &a.account_id, bob).await.unwrap();

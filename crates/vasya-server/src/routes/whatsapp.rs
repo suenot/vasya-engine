@@ -220,6 +220,30 @@ pub async fn media(
     ))
 }
 
+/// Send a file from a personal account: raw body, metadata in headers (x-file-name and x-caption are
+/// percent-encoded), the same contract as Telegram's media route.
+pub async fn send_media(
+    State(ctx): State<Arc<ServerContext>>,
+    Extension(user): Extension<UserId>,
+    Path((acc, chat)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<vasya_channel::Message>, ApiError> {
+    use percent_encoding::percent_decode_str;
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let decoded = |value: String| -> Result<String, ApiError> {
+        percent_decode_str(&value).decode_utf8().map(|s| s.to_string()).map_err(|_| ApiError::BadRequest("Invalid percent-encoding in header".into()))
+    };
+    let name = header("x-file-name").map(decoded).transpose()?;
+    let caption = header("x-caption").map(decoded).transpose()?;
+    let mime = header("x-mime-type").unwrap_or_else(|| "application/octet-stream".into());
+    provider(&ctx)?
+        .personal_send_media(&user.0, &acc, &chat, body.to_vec(), &mime, name.as_deref(), caption.as_deref())
+        .await
+        .map(Json)
+        .map_err(provider_error)
+}
+
 /// The profile picture of a chat or sender of a personal account (human session only).
 pub async fn avatar(
     State(ctx): State<Arc<ServerContext>>,

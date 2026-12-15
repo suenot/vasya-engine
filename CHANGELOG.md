@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-16
+
+### Added
+
+- **Sending files from a linked WhatsApp number.** `POST /api/v1/whatsapp/accounts/{acc}/chats/{chat}/media` takes the raw file as the body and `x-file-name`, `x-mime-type`, `x-caption` as headers (the same contract as Telegram's media route). The sidecar uploads it to WhatsApp as a photo, video, voice note, audio file or document by its mime type (up to 40 MB) and keeps its own copy, so the sent file shows in the conversation like a received one. Sidecar 0.4.0.
+
 ## [0.10.2] - 2026-12-16
 
 ### Added

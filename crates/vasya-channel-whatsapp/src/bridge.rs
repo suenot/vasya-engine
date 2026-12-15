@@ -38,6 +38,10 @@ pub trait PersonalBridge: Send + Sync {
     async fn avatar(&self, _session: &str, _jid: &str) -> Result<(Vec<u8>, String), String> {
         Err("this sidecar does not serve pictures".into())
     }
+    /// Send a file to a JID; returns the WhatsApp message id and what kind of attachment it became.
+    async fn send_media(&self, _session: &str, _to: &str, _bytes: Vec<u8>, _mime: &str, _name: Option<&str>, _caption: Option<&str>) -> Result<(String, String), String> {
+        Err("this sidecar cannot send files".into())
+    }
 }
 
 pub struct HttpBridge {
@@ -90,6 +94,34 @@ impl PersonalBridge for HttpBridge {
     }
     async fn remove(&self, session: &str) -> Result<(), String> {
         self.call(reqwest::Method::DELETE, &format!("/sessions/{session}"), None).await.map(|_| ())
+    }
+    async fn send_media(&self, session: &str, to: &str, bytes: Vec<u8>, mime: &str, name: Option<&str>, caption: Option<&str>) -> Result<(String, String), String> {
+        let mut query = vec![("to", to), ("mime", mime)];
+        if let Some(n) = name {
+            query.push(("name", n));
+        }
+        if let Some(c) = caption {
+            query.push(("caption", c));
+        }
+        let resp = self
+            .http
+            .post(format!("{}/sessions/{session}/send-media", self.base))
+            .bearer_auth(&self.token)
+            .query(&query)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|e| format!("personal WhatsApp sidecar unreachable: {}", e.without_url()))?;
+        let status = resp.status();
+        let v: Value = resp.json().await.unwrap_or(Value::Null);
+        if !status.is_success() {
+            let m = v["error"].as_str().unwrap_or("request failed");
+            return Err(format!("sending the file failed ({}): {}", status.as_u16(), m.chars().take(200).collect::<String>()));
+        }
+        match (v["message_id"].as_str(), v["kind"].as_str()) {
+            (Some(id), Some(kind)) => Ok((id.to_string(), kind.to_string())),
+            _ => Err("sidecar returned no message id".into()),
+        }
     }
     async fn avatar(&self, session: &str, jid: &str) -> Result<(Vec<u8>, String), String> {
         self.fetch_bytes(&format!("/sessions/{session}/avatar/{jid}"), "picture").await

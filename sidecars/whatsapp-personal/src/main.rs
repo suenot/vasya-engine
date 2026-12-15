@@ -17,7 +17,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -26,7 +26,9 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use whatsapp_rust::prelude::*;
-use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
+use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType, UploadOptions};
+use whatsapp_rust::media::{AudioOptions, DocumentOptions, ImageOptions, VideoOptions};
+use wacore::download::MediaType;
 use wacore::download::Downloadable;
 use wacore::proto_helpers::MessageExt;
 
@@ -227,10 +229,11 @@ async fn save_media(app: &Shared, client: &Client, owner: &str, account: &str, i
 async fn push_group_titles(app: &Shared, owner: &str, account: &str, client: &Client) {
     match client.groups().list_participating().await {
         Ok(groups) => {
-            let mut named = 0;
+            let (mut named, mut hinted, mut pairs) = (0, 0, 0);
             for g in groups {
                 // A two-person group: the other member is the author of every named message in it.
                 if g.participant_count == Some(2) {
+                    pairs += 1;
                     if let Ok(meta) = client.groups().fetch_metadata(&g.id).await {
                         let own = [client.pn(), client.lid()].into_iter().flatten().map(|j| j.user.to_string()).collect::<Vec<_>>();
                         let others: Vec<String> = meta
@@ -242,6 +245,7 @@ async fn push_group_titles(app: &Shared, owner: &str, account: &str, client: &Cl
                         if let [other] = others.as_slice() {
                             let hint = Ingest { id: "hint".into(), chat: g.id.to_string(), title: None, sender: None, outgoing: false, text: String::new(), ts: 0, media: None, rename: true, sender_id: Some(other.clone()) };
                             post_ingest(app, owner, account, &hint).await;
+                            hinted += 1;
                         }
                     }
                 }
@@ -250,7 +254,7 @@ async fn push_group_titles(app: &Shared, owner: &str, account: &str, client: &Cl
                 post_ingest(app, owner, account, &body).await;
                 named += 1;
             }
-            log::info!("group titles pushed: {named}");
+            log::info!("group titles pushed: {named}; two-person groups: {pairs}, authors hinted: {hinted}");
         }
         Err(e) => log::warn!("could not list groups: {e}"),
     }
@@ -488,6 +492,71 @@ async fn send(State(app): State<Shared>, Path((owner, account)): Path<(String, S
     Ok(Json(json!({ "message_id": sent.message_id.to_string() })))
 }
 
+/// Send a file: the bytes are the request body, the rest (to, mime, name, caption) is in the query.
+async fn send_media(State(app): State<Shared>, Path((owner, account)): Path<(String, String)>, Query(q): Query<HashMap<String, String>>, body: axum::body::Bytes) -> ApiResult<Json<Value>> {
+    let key = key_of(&owner, &account)?;
+    let live = app.live.lock().await.get(&key).cloned();
+    let Some(live) = live else { return fail(StatusCode::NOT_FOUND, "session not started") };
+    if live.state.lock().unwrap().state != "connected" {
+        return fail(StatusCode::CONFLICT, "session is not connected; scan the QR code first");
+    }
+    let to = q.get("to").cloned().unwrap_or_default();
+    if body.is_empty() || body.len() as u64 > MAX_MEDIA_BYTES || to.is_empty() || to.len() > 128 {
+        return fail(StatusCode::BAD_REQUEST, "invalid file or recipient");
+    }
+    let jid: Jid = to.parse().or_else(|_| fail(StatusCode::BAD_REQUEST, "invalid recipient"))?;
+    let mime = q.get("mime").cloned().filter(|m| !m.is_empty() && m.len() <= 100).unwrap_or_else(|| "application/octet-stream".into());
+    let name = q.get("name").cloned().filter(|n| !n.is_empty() && n.len() <= 200);
+    let caption = q.get("caption").cloned().filter(|c| !c.is_empty());
+    let voice = q.get("voice").is_some_and(|v| v == "1") || (mime.starts_with("audio/ogg") && name.as_deref().is_some_and(|n| n.starts_with("voice_")));
+    let (kind, media_type) = if mime.starts_with("image/") {
+        ("image", MediaType::Image)
+    } else if mime.starts_with("video/") {
+        ("video", MediaType::Video)
+    } else if mime.starts_with("audio/") {
+        (if voice { "voice" } else { "audio" }, MediaType::Audio)
+    } else {
+        ("document", MediaType::Document)
+    };
+    let bytes = body.to_vec();
+    let upload = live.client.upload(bytes.clone(), media_type, UploadOptions::default()).await.or_else(|e| fail(StatusCode::BAD_GATEWAY, format!("upload failed: {e}")))?;
+    let message = match kind {
+        "image" => {
+            let mut o = ImageOptions::default().with_mimetype(mime.clone());
+            if let Some(c) = &caption { o = o.with_caption(c.clone()); }
+            whatsapp_rust::media::image_message(upload, o)
+        }
+        "video" => {
+            let mut o = VideoOptions::default().with_mimetype(mime.clone());
+            if let Some(c) = &caption { o = o.with_caption(c.clone()); }
+            whatsapp_rust::media::video_message(upload, o)
+        }
+        "audio" | "voice" => {
+            let mut o = AudioOptions::default().with_mimetype(mime.clone());
+            if voice { o = o.with_ptt(true); }
+            whatsapp_rust::media::audio_message(upload, o)
+        }
+        _ => {
+            let mut o = DocumentOptions::default().with_mimetype(mime.clone());
+            if let Some(n) = &name { o = o.with_file_name(n.clone()); }
+            if let Some(c) = &caption { o = o.with_caption(c.clone()); }
+            whatsapp_rust::media::document_message(upload, o)
+        }
+    };
+    let sent = live.client.send_message(jid, message).await.or_else(|e| fail(StatusCode::BAD_GATEWAY, format!("send failed: {e}")))?;
+    let id = sent.message_id.to_string();
+    // Keep our own copy so the sent file shows in the conversation like a received one.
+    if safe_id(&id) {
+        let path = media_path(&app, &owner, &account, &id);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path.with_extension("mime"), &mime);
+        let _ = std::fs::write(&path, &bytes);
+    }
+    Ok(Json(json!({ "message_id": id, "kind": kind })))
+}
+
 /// An attachment saved earlier, for the server to pass on.
 async fn media(State(app): State<Shared>, Path((owner, account, id)): Path<(String, String, String)>) -> Response {
     if key_of(&owner, &account).is_err() || !safe_id(&id) {
@@ -648,6 +717,7 @@ async fn main() {
         .route("/sessions/{owner}/{account}/send", post(send))
         .route("/sessions/{owner}/{account}/media/{id}", get(media))
         .route("/sessions/{owner}/{account}/avatar/{jid}", get(avatar))
+        .route("/sessions/{owner}/{account}/send-media", post(send_media).layer(DefaultBodyLimit::max(MAX_MEDIA_BYTES as usize + 1024 * 1024)))
         .layer(middleware::from_fn_with_state(app.clone(), auth))
         .with_state(app);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
