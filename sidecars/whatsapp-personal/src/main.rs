@@ -153,6 +153,36 @@ fn pick_media(message: &waproto::whatsapp::Message) -> Option<Picked<'_>> {
     None
 }
 
+/// What to show for a message with no text and no downloadable attachment. `None`: show nothing
+/// (edits, deletions, reactions and the parent of a photo album carry no content of their own).
+fn placeholder(message: &waproto::whatsapp::Message) -> Option<String> {
+    let b = message.get_base_message();
+    if b.protocol_message.as_option().is_some()
+        || b.reaction_message.as_option().is_some()
+        || b.enc_reaction_message.as_option().is_some()
+        || b.album_message.as_option().is_some()
+        || b.sender_key_distribution_message.as_option().is_some()
+    {
+        return None;
+    }
+    if b.contact_message.as_option().is_some() || b.contacts_array_message.as_option().is_some() {
+        return Some("[contact]".into());
+    }
+    if b.location_message.as_option().is_some() || b.live_location_message.as_option().is_some() {
+        return Some("[location]".into());
+    }
+    if b.poll_creation_message.as_option().is_some() || b.poll_creation_message_v2.as_option().is_some() || b.poll_creation_message_v3.as_option().is_some() {
+        return Some("[poll]".into());
+    }
+    if b.event_message.as_option().is_some() {
+        return Some("[event]".into());
+    }
+    // Keep the set fields in the local log so the next kind can be taught.
+    let set: Vec<String> = format!("{b:?}").split(", ").filter(|p| !p.ends_with("None") && !p.contains(": None")).map(|p| p.chars().take(60).collect()).take(8).collect();
+    log::info!("unsupported WhatsApp message kind: {}", set.join(", "));
+    Some("[unsupported message]".into())
+}
+
 /// Message ids become file names: accept only plain ones.
 fn safe_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -244,11 +274,14 @@ async fn ingest_history(app: &Shared, owner: &str, account: &str, client: &Clien
             let Some(content) = m.message.as_option() else { continue };
             let (Some(id), outgoing) = (m.key.id.clone(), m.key.from_me.unwrap_or(false)) else { continue };
             let picked = pick_media(content);
-            let text = content
-                .text_content()
-                .or_else(|| content.get_caption())
-                .map(str::to_string)
-                .unwrap_or_else(|| if picked.is_some() { String::new() } else { "[media]".into() });
+            let text = match content.text_content().or_else(|| content.get_caption()).map(str::to_string) {
+                Some(t) => t,
+                None if picked.is_some() => String::new(),
+                None => match placeholder(content) {
+                    Some(p) => p,
+                    None => continue,
+                },
+            };
             let media = picked.as_ref().map(|p| p.meta.clone());
             if picked.is_some() {
                 attachments.insert(id.clone(), content);
@@ -352,12 +385,14 @@ async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), S
                     return;
                 }
                 let picked = pick_media(&ctx.message);
-                let text = ctx
-                    .message
-                    .text_content()
-                    .or_else(|| ctx.message.get_caption())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| if picked.is_some() { String::new() } else { "[media]".into() });
+                let text = match ctx.message.text_content().or_else(|| ctx.message.get_caption()).map(str::to_string) {
+                    Some(t) => t,
+                    None if picked.is_some() => String::new(),
+                    None => match placeholder(&ctx.message) {
+                        Some(p) => p,
+                        None => return,
+                    },
+                };
                 let media = picked.as_ref().map(|p| p.meta.clone());
                 let chat = chat_id_of(&info.source.chat.to_string());
                 let outgoing = info.source.is_from_me;

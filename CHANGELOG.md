@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-16
+
+### Fixed
+
+- Messages with no text and no file no longer show as "[media]". Edits, deletions, reactions and the parent of a photo album are not shown at all; contacts, locations, polls and events show as "[contact]", "[location]", "[poll]", "[event]"; anything else shows as "[unsupported message]" and its kind goes to the sidecar log (sidecar 0.3.1).
+
 ## [0.10.0] - 2026-12-16
 
 ### Added
