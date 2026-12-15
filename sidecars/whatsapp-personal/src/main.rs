@@ -229,6 +229,22 @@ async fn push_group_titles(app: &Shared, owner: &str, account: &str, client: &Cl
         Ok(groups) => {
             let mut named = 0;
             for g in groups {
+                // A two-person group: the other member is the author of every named message in it.
+                if g.participant_count == Some(2) {
+                    if let Ok(meta) = client.groups().fetch_metadata(&g.id).await {
+                        let own = [client.pn(), client.lid()].into_iter().flatten().map(|j| j.user.to_string()).collect::<Vec<_>>();
+                        let others: Vec<String> = meta
+                            .participants
+                            .iter()
+                            .filter(|p| !own.contains(&p.jid.user.to_string()) && !p.phone_number.as_ref().is_some_and(|n| own.contains(&n.user.to_string())))
+                            .map(|p| chat_id_of(&p.jid.to_non_ad().to_string()))
+                            .collect();
+                        if let [other] = others.as_slice() {
+                            let hint = Ingest { id: "hint".into(), chat: g.id.to_string(), title: None, sender: None, outgoing: false, text: String::new(), ts: 0, media: None, rename: true, sender_id: Some(other.clone()) };
+                            post_ingest(app, owner, account, &hint).await;
+                        }
+                    }
+                }
                 let Some(subject) = g.subject.filter(|s| !s.is_empty()) else { continue };
                 let body = Ingest { id: "rename".into(), chat: g.id.to_string(), title: Some(subject), sender: None, outgoing: false, text: String::new(), ts: 0, media: None, rename: true, sender_id: None };
                 post_ingest(app, owner, account, &body).await;
@@ -507,7 +523,7 @@ async fn avatar(State(app): State<Shared>, Path((owner, account, jid)): Path<(St
     if key_of(&owner, &account).is_err() || !safe_jid(&jid) {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid jid" }))).into_response();
     }
-    let jid = if jid.contains('@') { jid } else { format!("{jid}@s.whatsapp.net") };
+    let jid = if jid == "me" || jid.contains('@') { jid } else { format!("{jid}@s.whatsapp.net") };
     let name: String = jid.chars().map(|c| if c == '@' || c == ':' { '_' } else { c }).collect();
     let path = app.dir.join("avatars").join(&owner).join(&account).join(name);
     let with = |suffix: &str| {
@@ -530,6 +546,15 @@ async fn avatar(State(app): State<Shared>, Path((owner, account, jid)): Path<(St
     if live.state.lock().unwrap().state != "connected" {
         return not_found();
     }
+    // "me" is the linked number itself (the account's own picture).
+    let jid = if jid == "me" {
+        match live.client.pn() {
+            Some(own) => own.to_non_ad().to_string(),
+            None => return not_found(),
+        }
+    } else {
+        jid
+    };
     let Ok(target): Result<Jid, _> = jid.parse() else { return not_found() };
     let _one_at_a_time = app.avatar_gate.lock().await;
     let request = if jid.ends_with("@g.us") {

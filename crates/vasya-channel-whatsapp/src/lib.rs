@@ -396,7 +396,8 @@ impl WhatsAppProvider {
             return Err(ProviderError::NotFound("WhatsApp account not found".into()));
         }
         // Only JIDs this account already knows (a chat, or a sender inside one) reach the sidecar.
-        let known = a.chats.contains_key(jid)
+        let known = jid == "me"
+            || a.chats.contains_key(jid)
             || a.chats.values().flat_map(|c| c.messages.iter()).any(|m| m.sender.as_deref() == Some(jid) || m.sender_id.as_deref() == Some(jid));
         if !known {
             return Err(ProviderError::NotFound("picture not found".into()));
@@ -416,6 +417,23 @@ impl WhatsAppProvider {
         }
         if m.id.is_empty() || m.id.len() > 128 || m.chat.is_empty() || m.chat.len() > 128 || m.chat.chars().any(char::is_control) {
             return Err(invalid("invalid message"));
+        }
+        if m.rename && m.title.is_none() && m.sender_id.is_some() {
+            // "The only other member of this two-person group is this JID": messages stored with just a
+            // name learn the id when exactly one such name is in the chat.
+            let _g = self.write_lock.lock().await;
+            let mut acct = self.load(owner, account)?;
+            if let Some(chat) = acct.chats.get_mut(&m.chat) {
+                let names: std::collections::HashSet<&String> = chat.messages.iter().filter(|x| !x.outgoing && x.sender_id.is_none()).filter_map(|x| x.sender.as_ref()).collect();
+                if names.len() == 1 {
+                    let id = m.sender_id.clone().unwrap_or_default();
+                    for x in chat.messages.iter_mut().filter(|x| !x.outgoing && x.sender_id.is_none() && x.sender.is_some()) {
+                        x.sender_id = Some(id.clone());
+                    }
+                    self.store.save(owner, account, &acct).map_err(store_err)?;
+                }
+            }
+            return Ok(());
         }
         if m.rename {
             // A title with no message (group subjects). Unknown chats are left alone: no empty chats are made.
@@ -919,6 +937,14 @@ mod tests {
         p.personal_ingest(&owner, &a.account_id, member).await.unwrap();
         let team = p.history(&Caller::new("u1"), &AccountId(a.account_id.clone()), &ChatId("120363@g.us".into()), page()).await.unwrap();
         assert!(team.iter().all(|m| m.sender_id.as_deref() == Some("5550001")), "the author's earlier message learns the id");
+        // A two-person group names its only other member: stored names learn the id from the hint.
+        let bob = IngestMessage { id: "B1".into(), chat: "777@g.us".into(), title: Some("Duo".into()), sender: Some("Bob".into()), outgoing: false, text: "hey".into(), ts: 0, media: None, rename: false, sender_id: None };
+        p.personal_ingest(&owner, &a.account_id, bob).await.unwrap();
+        let hint = IngestMessage { id: "hint".into(), chat: "777@g.us".into(), title: None, sender: None, outgoing: false, text: String::new(), ts: 0, media: None, rename: true, sender_id: Some("6660002".into()) };
+        p.personal_ingest(&owner, &a.account_id, hint).await.unwrap();
+        let duo = p.history(&Caller::new("u1"), &AccountId(a.account_id.clone()), &ChatId("777@g.us".into()), page()).await.unwrap();
+        assert_eq!(duo[0].sender_id.as_deref(), Some("6660002"));
+        assert!(!matches!(p.personal_avatar("u1", &a.account_id, "me").await, Err(ProviderError::NotFound(m)) if m == "picture not found"), "own picture is always asked for");
         let unknown = p.personal_avatar("u1", &a.account_id, "999").await.unwrap_err();
         assert!(matches!(unknown, ProviderError::NotFound(m) if m == "picture not found"));
         for known in ["79001112233", "120363@g.us", "5550001"] {

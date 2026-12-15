@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-16
+
+### Added
+
+- **The linked number's own picture** at `GET /api/v1/whatsapp/accounts/{acc}/avatar/me` (the app shows it in the account circle).
+- **Authors of old group messages in two-person groups.** Messages stored before 0.10.0 have only a push name. When a group has exactly two members, the sidecar tells the server who the other one is, and the stored names learn that id, so their pictures show.
+
 ## [0.10.1] - 2026-12-16
 
 ### Fixed
