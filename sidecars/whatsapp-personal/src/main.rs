@@ -126,6 +126,14 @@ async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), S
     let (a2, owner2, account2) = (app.clone(), owner.to_string(), account.to_string());
     let bot = Bot::builder()
         .with_backend(store)
+        // How the device is listed under Linked devices on the phone. The library default is
+        // "rust" / unknown device; a browser-style entry is what WhatsApp Web shows and what the
+        // owner expects to see. Only applied at the first pairing of an account.
+        .with_device_props(
+            wacore::store::DevicePropsOverride::new()
+                .with_os("Mac OS")
+                .with_platform_type(waproto::whatsapp::device_props::PlatformType::FIREFOX),
+        )
         .on_qr_code(move |code, _t| {
             let s = s_qr.clone();
             async move {

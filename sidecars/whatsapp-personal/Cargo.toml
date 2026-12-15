@@ -1,6 +1,6 @@
 [package]
 name = "vasya-whatsapp-personal"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "Unlicense"
 description = "Optional sidecar: links a personal WhatsApp number as a Web device for vasya-server. Breaks WhatsApp's terms; can get the number banned."
@@ -10,6 +10,8 @@ description = "Optional sidecar: links a personal WhatsApp number as a Web devic
 
 [dependencies]
 whatsapp-rust = "0.8"
+wacore = "0.8"
+waproto = "0.8"
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

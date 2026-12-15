@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-15
+
+### Changed
+
+- The personal WhatsApp sidecar now registers as a Firefox browser on Mac OS in the phone's Linked devices list. It used to show the library default ("rust", unknown device). It is only a label: the client is still unofficial and the number can still be banned. The label is set at the first pairing, so an already linked account must be removed and linked again to show it.
+
 ## [0.8.0] - 2026-12-14
 
 ### Added

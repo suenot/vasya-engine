@@ -2253,6 +2253,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "wacore",
+ "waproto",
  "whatsapp-rust",
 ]
 
