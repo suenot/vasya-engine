@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-15
+
+### Fixed
+
+- The personal WhatsApp sidecar now stores the chats and recent messages that the phone sends right after linking (history sync). It used to drop them, so a freshly linked number showed one empty-looking chat with a raw id as its title. Up to 50 newest messages per chat are kept, with chat names and group senders when the phone provides them. History arrives only when a number is linked, so an account linked before this version must be removed and linked again to get it.
+
 ## [0.8.1] - 2026-12-15
 
 ### Changed

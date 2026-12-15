@@ -99,6 +99,59 @@ struct Ingest {
     ts: i64,
 }
 
+async fn post_ingest(app: &Shared, owner: &str, account: &str, body: &Ingest) {
+    let url = format!("{}/api/v1/whatsapp/personal/ingest/{owner}/{account}", app.server);
+    if let Err(e) = app.http.post(url).bearer_auth(&app.token).json(body).send().await {
+        log::warn!("could not push a message to vasya-server: {}", e.without_url());
+    }
+}
+
+/// Newest messages kept per chat from a history sync; older ones stay on the phone.
+const HISTORY_PER_CHAT: usize = 50;
+
+async fn ingest_history(app: &Shared, owner: &str, account: &str, sync: &waproto::whatsapp::HistorySync) {
+    let names: HashMap<String, String> = sync
+        .pushnames
+        .iter()
+        .filter_map(|p| Some((p.id.clone()?, p.pushname.clone()?)))
+        .filter(|(_, n)| !n.is_empty())
+        .collect();
+    let mut sent = 0usize;
+    for conv in &sync.conversations {
+        let chat = chat_id_of(&conv.id);
+        let group = conv.id.ends_with("@g.us");
+        let title = conv
+            .name
+            .clone()
+            .or_else(|| conv.display_name.clone())
+            .or_else(|| names.get(&conv.id).cloned())
+            .filter(|t| !t.is_empty());
+        let mut rows: Vec<Ingest> = Vec::new();
+        for hm in &conv.messages {
+            let Some(m) = hm.message.as_option() else { continue };
+            let Some(content) = m.message.as_option() else { continue };
+            let (Some(id), outgoing) = (m.key.id.clone(), m.key.from_me.unwrap_or(false)) else { continue };
+            let text = content.text_content().map(str::to_string).unwrap_or_else(|| "[media]".into());
+            let sender = if outgoing {
+                None
+            } else if group {
+                m.participant.clone().or_else(|| m.key.participant.clone()).map(|p| chat_id_of(&p))
+            } else {
+                title.clone().or_else(|| Some(chat.clone()))
+            };
+            let ts = m.message_timestamp.unwrap_or(0) as i64;
+            rows.push(Ingest { id, chat: chat.clone(), title: title.clone(), sender, outgoing, text, ts });
+        }
+        rows.sort_by_key(|r| r.ts);
+        let skip = rows.len().saturating_sub(HISTORY_PER_CHAT);
+        for row in rows.iter().skip(skip) {
+            post_ingest(app, owner, account, row).await;
+            sent += 1;
+        }
+    }
+    log::info!("history sync: pushed {sent} messages from {} chats", sync.conversations.len());
+}
+
 async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), String> {
     let key = format!("{owner}/{account}");
     let mut live = app.live.lock().await;
@@ -124,6 +177,7 @@ async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), S
     let state = Arc::new(Mutex::new(Pairing { state: "starting", qr: None }));
     let (s_qr, s_ok, s_out) = (state.clone(), state.clone(), state.clone());
     let (a2, owner2, account2) = (app.clone(), owner.to_string(), account.to_string());
+    let (a3, owner3, account3) = (app.clone(), owner.to_string(), account.to_string());
     let bot = Bot::builder()
         .with_backend(store)
         // How the device is listed under Linked devices on the phone. The library default is
@@ -172,9 +226,16 @@ async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), S
                 };
                 let title = (!outgoing && !info.source.is_group && !push.is_empty()).then_some(push);
                 let body = Ingest { id: info.id.to_string(), chat, title, sender, outgoing, text, ts: 0 };
-                let url = format!("{}/api/v1/whatsapp/personal/ingest/{owner}/{account}", app.server);
-                if let Err(e) = app.http.post(url).bearer_auth(&app.token).json(&body).send().await {
-                    log::warn!("could not push a message to vasya-server: {}", e.without_url());
+                post_ingest(&app, &owner, &account, &body).await;
+            }
+        })
+        .on_event_for(&[EventKind::HistorySync], move |event, _client| {
+            let (app, owner, account) = (a3.clone(), owner3.clone(), account3.clone());
+            async move {
+                if let Event::HistorySync(h) = &*event {
+                    if let Some(sync) = h.get() {
+                        ingest_history(&app, &owner, &account, sync).await;
+                    }
                 }
             }
         })
