@@ -65,6 +65,7 @@ fn to_message(m: dto::Message) -> Message {
         sender: m.sender_name,
         outgoing: m.is_outgoing,
         media: None,
+        sender_id: None,
     }
 }
 

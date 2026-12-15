@@ -220,6 +220,22 @@ pub async fn media(
     ))
 }
 
+/// The profile picture of a chat or sender of a personal account (human session only).
+pub async fn avatar(
+    State(ctx): State<Arc<ServerContext>>,
+    Extension(user): Extension<UserId>,
+    Path((acc, jid)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let (bytes, mime) = provider(&ctx)?.personal_avatar(&user.0, &acc, &jid).await.map_err(provider_error)?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, mime),
+            (axum::http::header::CACHE_CONTROL, "private, max-age=3600".to_string()),
+        ],
+        bytes,
+    ))
+}
+
 pub async fn pairing(
     State(ctx): State<Arc<ServerContext>>,
     Extension(user): Extension<UserId>,

@@ -34,6 +34,10 @@ pub trait PersonalBridge: Send + Sync {
     async fn media(&self, _session: &str, _message_id: &str) -> Result<(Vec<u8>, String), String> {
         Err("this sidecar does not keep attachments".into())
     }
+    /// A profile picture (contact or group) the sidecar fetched: its bytes and mime type.
+    async fn avatar(&self, _session: &str, _jid: &str) -> Result<(Vec<u8>, String), String> {
+        Err("this sidecar does not serve pictures".into())
+    }
 }
 
 pub struct HttpBridge {
@@ -87,16 +91,26 @@ impl PersonalBridge for HttpBridge {
     async fn remove(&self, session: &str) -> Result<(), String> {
         self.call(reqwest::Method::DELETE, &format!("/sessions/{session}"), None).await.map(|_| ())
     }
+    async fn avatar(&self, session: &str, jid: &str) -> Result<(Vec<u8>, String), String> {
+        self.fetch_bytes(&format!("/sessions/{session}/avatar/{jid}"), "picture").await
+    }
     async fn media(&self, session: &str, message_id: &str) -> Result<(Vec<u8>, String), String> {
+        self.fetch_bytes(&format!("/sessions/{session}/media/{message_id}"), "attachment").await
+    }
+}
+
+impl HttpBridge {
+    /// GET bytes from the sidecar: the body and its content type.
+    async fn fetch_bytes(&self, path: &str, what: &str) -> Result<(Vec<u8>, String), String> {
         let resp = self
             .http
-            .get(format!("{}/sessions/{session}/media/{message_id}", self.base))
+            .get(format!("{}{path}", self.base))
             .bearer_auth(&self.token)
             .send()
             .await
             .map_err(|e| format!("personal WhatsApp sidecar unreachable: {}", e.without_url()))?;
         if !resp.status().is_success() {
-            return Err(format!("attachment not available ({})", resp.status().as_u16()));
+            return Err(format!("{what} not available ({})", resp.status().as_u16()));
         }
         let mime = resp
             .headers()
@@ -104,7 +118,7 @@ impl PersonalBridge for HttpBridge {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_string();
-        let bytes = resp.bytes().await.map_err(|e| format!("attachment download failed: {}", e.without_url()))?;
+        let bytes = resp.bytes().await.map_err(|e| format!("{what} download failed: {}", e.without_url()))?;
         Ok((bytes.to_vec(), mime))
     }
 }
@@ -126,6 +140,9 @@ pub struct IngestMessage {
     /// Only set the chat's title; `id` and `text` are ignored.
     #[serde(default)]
     pub rename: bool,
+    /// The author's JID, when `sender` is a push name.
+    #[serde(default)]
+    pub sender_id: Option<String>,
 }
 
 /// Chat id used in our store: the phone number for direct chats, the full JID otherwise.

@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-16
+
+### Added
+
+- **WhatsApp profile pictures** for chats and for the people in groups. The sidecar fetches the small picture of a contact or group from WhatsApp (one request at a time, kept on its disk for a day; "no picture" is remembered for three hours) and the server hands it out at `GET /api/v1/whatsapp/accounts/{acc}/avatar/{jid}` (human session only; only JIDs the account already knows, a chat or a group sender, reach the sidecar).
+- **The author's id on group messages.** Group messages from a live link carry the sender's push name as `sender`; they now also carry `sender_id` (the JID), so the app can look the person up. Earlier messages of the same author in the chat learn the id when the next one arrives.
+
+### Changed
+
+- Sidecar 0.3.0. `vasya_channel::Message` has an optional `sender_id` (absent for Telegram and email).
+
 ## [0.9.0] - 2026-12-16
 
 ### Added

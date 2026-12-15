@@ -104,6 +104,12 @@ pub(crate) async fn record_incoming(
     if chat.messages.iter().any(|x| x.id == msg.id) || chat.messages.len() >= MAX_MESSAGES_PER_CHAT {
         return false;
     }
+    if let (Some(name), Some(id)) = (&msg.sender, &msg.sender_id) {
+        // Earlier messages of the same author (stored before their id was known) learn it now.
+        for old in chat.messages.iter_mut().filter(|x| x.sender_id.is_none() && x.sender.as_ref() == Some(name)) {
+            old.sender_id = Some(id.clone());
+        }
+    }
     chat.messages.push(msg.clone());
     chat.messages.sort_by_key(|x| x.ts);
     if store.save(owner, account, &acct).is_err() {
@@ -116,7 +122,7 @@ pub(crate) async fn record_incoming(
                 account_id: AccountId(account.to_string()),
                 chat_id: Some(ChatId(chat_id.to_string())),
                 kind: "message".into(),
-                payload: serde_json::json!({ "id": msg.id, "text": msg.text, "timestamp": msg.ts, "sender": msg.sender, "media": msg.media }),
+                payload: serde_json::json!({ "id": msg.id, "text": msg.text, "timestamp": msg.ts, "sender": msg.sender, "sender_id": msg.sender_id, "media": msg.media }),
             });
         }
     }
@@ -382,6 +388,26 @@ impl WhatsAppProvider {
             .map_err(ProviderError::NotFound)
     }
 
+    /// The profile picture of a chat or of a sender in one of this account's chats.
+    pub async fn personal_avatar(&self, user: &str, account: &str, jid: &str) -> Result<(Vec<u8>, String), ProviderError> {
+        let owner = owner_key(user);
+        let a = self.load(&owner, account)?;
+        if !matches!(a.kind, AccountKind::Personal) {
+            return Err(ProviderError::NotFound("WhatsApp account not found".into()));
+        }
+        // Only JIDs this account already knows (a chat, or a sender inside one) reach the sidecar.
+        let known = a.chats.contains_key(jid)
+            || a.chats.values().flat_map(|c| c.messages.iter()).any(|m| m.sender.as_deref() == Some(jid) || m.sender_id.as_deref() == Some(jid));
+        if !known {
+            return Err(ProviderError::NotFound("picture not found".into()));
+        }
+        let bridge = self.bridge()?;
+        bridge
+            .avatar(&Self::session(&owner, account), jid)
+            .await
+            .map_err(ProviderError::NotFound)
+    }
+
     /// A message pushed by the sidecar (the server checks its bearer token first).
     pub async fn personal_ingest(&self, owner: &str, account: &str, m: IngestMessage) -> Result<(), ProviderError> {
         let a = self.load(owner, account)?;
@@ -413,6 +439,7 @@ impl WhatsAppProvider {
             outgoing: m.outgoing,
             text: Some(clip(&m.text)),
             media: m.media,
+            sender_id: m.sender_id,
         };
         record_incoming(&self.store, &self.write_lock, &self.notifier, owner, account, &m.chat, m.title.as_deref(), msg).await;
         Ok(())
@@ -472,6 +499,7 @@ impl WhatsAppProvider {
                 outgoing: m.sender.is_some() && m.sender == me,
                 text: Some(clip(&m.text)),
                 media: None,
+                sender_id: None,
             });
             added += 1;
         }
@@ -550,6 +578,7 @@ impl WhatsAppProvider {
                 outgoing: false,
                 text: Some(clip(&m.text)),
                 media: None,
+                sender_id: None,
             };
             chat.messages.push(msg.clone());
             chat.messages.sort_by_key(|x| x.ts);
@@ -565,7 +594,7 @@ impl WhatsAppProvider {
                 account_id: AccountId(account.to_string()),
                 chat_id: Some(ChatId(chat)),
                 kind: "message".into(),
-                payload: serde_json::json!({ "id": msg.id, "text": msg.text, "timestamp": msg.ts, "sender": msg.sender, "media": msg.media }),
+                payload: serde_json::json!({ "id": msg.id, "text": msg.text, "timestamp": msg.ts, "sender": msg.sender, "sender_id": msg.sender_id, "media": msg.media }),
             });
         }
         Ok(count)
@@ -581,6 +610,7 @@ fn to_message(chat: &str, m: &StoredMessage) -> Message {
         sender: m.sender.clone(),
         outgoing: m.outgoing,
         media: m.media.clone(),
+        sender_id: m.sender_id.clone(),
     }
 }
 
@@ -644,7 +674,7 @@ impl ChannelProvider for WhatsAppProvider {
                 return Err(invalid("invalid chat id"));
             }
             let wamid = bridge.send(&Self::session(&owner, &acct.0), &to, &text).await.map_err(ProviderError::Other)?;
-            let msg = StoredMessage { id: wamid, ts: self.now(), sender: None, outgoing: true, text: Some(text), media: None };
+            let msg = StoredMessage { id: wamid, ts: self.now(), sender: None, outgoing: true, text: Some(text), media: None, sender_id: None };
             let out = to_message(&chat.0, &msg);
             record_incoming(&self.store, &self.write_lock, &self.notifier, &owner, &acct.0, &chat.0, None, msg).await;
             return Ok(out);
@@ -673,6 +703,7 @@ impl ChannelProvider for WhatsAppProvider {
             outgoing: true,
             text: Some(text),
             media: None,
+            sender_id: None,
         };
         let out = to_message(&chat.0, &msg);
         let c = a.chats.entry(chat.0.clone()).or_default();
@@ -859,7 +890,7 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
         p.set_notifier(Arc::new(move |e| sink.lock().unwrap().push(e)));
-        let m = |id: &str, out: bool| IngestMessage { id: id.into(), chat: "79001112233".into(), title: Some("Ivan".into()), sender: Some("Ivan".into()), outgoing: out, text: "yo".into(), ts: 0, media: None, rename: false };
+        let m = |id: &str, out: bool| IngestMessage { id: id.into(), chat: "79001112233".into(), title: Some("Ivan".into()), sender: Some("Ivan".into()), outgoing: out, text: "yo".into(), ts: 0, media: None, rename: false, sender_id: None };
         p.personal_ingest(&owner, &a.account_id, m("A", false)).await.unwrap();
         p.personal_ingest(&owner, &a.account_id, m("A", false)).await.unwrap(); // duplicate
         p.personal_ingest(&owner, &a.account_id, m("B", true)).await.unwrap();
@@ -869,18 +900,31 @@ mod tests {
         assert!(p.personal_ingest(&owner_key("u2"), &a.account_id, m("C", false)).await.is_err());
 
         // A title-only push renames an existing chat and never creates an empty one.
-        let rename = |chat: &str, title: &str| IngestMessage { id: "rename".into(), chat: chat.into(), title: Some(title.into()), sender: None, outgoing: false, text: String::new(), ts: 0, media: None, rename: true };
+        let rename = |chat: &str, title: &str| IngestMessage { id: "rename".into(), chat: chat.into(), title: Some(title.into()), sender: None, outgoing: false, text: String::new(), ts: 0, media: None, rename: true, sender_id: None };
         p.personal_ingest(&owner, &a.account_id, rename("79001112233", "Ivan Petrov")).await.unwrap();
         p.personal_ingest(&owner, &a.account_id, rename("120363@g.us", "Group")).await.unwrap();
         let chats = p.list_chats(&Caller::new("u1"), &AccountId(a.account_id.clone()), page()).await.unwrap();
         assert_eq!(chats.len(), 1, "a rename does not create chats");
         assert_eq!(chats[0].title, "Ivan Petrov");
         // An attachment is described on the message and only known ones reach the sidecar.
-        let photo = IngestMessage { id: "P1".into(), chat: "79001112233".into(), title: None, sender: Some("Ivan".into()), outgoing: false, text: String::new(), ts: 0, media: Some(vasya_channel::MediaRef { kind: "image".into(), mime: Some("image/jpeg".into()), name: None, size: Some(3) }), rename: false };
+        let photo = IngestMessage { id: "P1".into(), chat: "79001112233".into(), title: None, sender: Some("Ivan".into()), outgoing: false, text: String::new(), ts: 0, media: Some(vasya_channel::MediaRef { kind: "image".into(), mime: Some("image/jpeg".into()), name: None, size: Some(3) }), rename: false, sender_id: None };
         p.personal_ingest(&owner, &a.account_id, photo).await.unwrap();
         let with_media = p.history(&Caller::new("u1"), &AccountId(a.account_id.clone()), &ChatId("79001112233".into()), page()).await.unwrap();
         assert_eq!(with_media.iter().filter(|m| m.media.as_ref().is_some_and(|x| x.kind == "image")).count(), 1);
         assert!(matches!(p.personal_media("u1", &a.account_id, "A").await, Err(ProviderError::NotFound(_))), "text message has no attachment");
+        // Pictures: only JIDs the account knows (a chat, or the id of a group sender) go to the sidecar.
+        let member = IngestMessage { id: "G1".into(), chat: "120363@g.us".into(), title: Some("Team".into()), sender: Some("Ann".into()), outgoing: false, text: "hi".into(), ts: 0, media: None, rename: false, sender_id: Some("5550001".into()) };
+        let earlier = IngestMessage { id: "G0".into(), chat: "120363@g.us".into(), title: None, sender: Some("Ann".into()), outgoing: false, text: "before".into(), ts: 0, media: None, rename: false, sender_id: None };
+        p.personal_ingest(&owner, &a.account_id, earlier).await.unwrap();
+        p.personal_ingest(&owner, &a.account_id, member).await.unwrap();
+        let team = p.history(&Caller::new("u1"), &AccountId(a.account_id.clone()), &ChatId("120363@g.us".into()), page()).await.unwrap();
+        assert!(team.iter().all(|m| m.sender_id.as_deref() == Some("5550001")), "the author's earlier message learns the id");
+        let unknown = p.personal_avatar("u1", &a.account_id, "999").await.unwrap_err();
+        assert!(matches!(unknown, ProviderError::NotFound(m) if m == "picture not found"));
+        for known in ["79001112233", "120363@g.us", "5550001"] {
+            let e = p.personal_avatar("u1", &a.account_id, known).await.unwrap_err();
+            assert!(matches!(e, ProviderError::NotFound(m) if m != "picture not found"), "{known} reaches the sidecar");
+        }
 
         let c = Caller::new("u1");
         let acct = AccountId(a.account_id.clone());

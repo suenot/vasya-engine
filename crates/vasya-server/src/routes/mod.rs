@@ -309,6 +309,7 @@ pub fn api_router(ctx: Arc<ServerContext>) -> Router {
         .route("/whatsapp/accounts/{acc}", delete(whatsapp::delete_account))
         .route("/whatsapp/accounts/{acc}/pairing", get(whatsapp::pairing))
         .route("/whatsapp/accounts/{acc}/messages/{msg}/media", get(whatsapp::media))
+        .route("/whatsapp/accounts/{acc}/avatar/{jid}", get(whatsapp::avatar))
         .route(
             "/whatsapp/accounts/{acc}/import",
             post(whatsapp::import_export).layer(DefaultBodyLimit::max(whatsapp::IMPORT_BODY_LIMIT)),

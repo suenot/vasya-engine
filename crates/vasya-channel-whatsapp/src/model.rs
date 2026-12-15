@@ -59,6 +59,9 @@ pub struct StoredMessage {
     /// Attachment description; the bytes stay with the sidecar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<vasya_channel::MediaRef>,
+    /// The author's JID when `sender` is a push name (group messages).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_id: Option<String>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StoredChat {

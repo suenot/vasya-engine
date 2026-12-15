@@ -26,6 +26,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
 use wacore::download::Downloadable;
 use wacore::proto_helpers::MessageExt;
 
@@ -48,6 +49,8 @@ struct App {
     server: String,
     http: reqwest::Client,
     live: tokio::sync::Mutex<HashMap<String, Arc<Live>>>,
+    /// Picture lookups go one at a time: WhatsApp answers bursts with 429.
+    avatar_gate: tokio::sync::Mutex<()>,
 }
 
 type Shared = Arc<App>;
@@ -104,6 +107,9 @@ struct Ingest {
     /// Only set the chat title (group subjects come from the group list, not from messages).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     rename: bool,
+    /// The author's JID in groups, where `sender` is a push name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sender_id: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -194,7 +200,7 @@ async fn push_group_titles(app: &Shared, owner: &str, account: &str, client: &Cl
             let mut named = 0;
             for g in groups {
                 let Some(subject) = g.subject.filter(|s| !s.is_empty()) else { continue };
-                let body = Ingest { id: "rename".into(), chat: g.id.to_string(), title: Some(subject), sender: None, outgoing: false, text: String::new(), ts: 0, media: None, rename: true };
+                let body = Ingest { id: "rename".into(), chat: g.id.to_string(), title: Some(subject), sender: None, outgoing: false, text: String::new(), ts: 0, media: None, rename: true, sender_id: None };
                 post_ingest(app, owner, account, &body).await;
                 named += 1;
             }
@@ -255,7 +261,8 @@ async fn ingest_history(app: &Shared, owner: &str, account: &str, client: &Clien
                 title.clone().or_else(|| Some(chat.clone()))
             };
             let ts = m.message_timestamp.unwrap_or(0) as i64;
-            rows.push(Ingest { id, chat: chat.clone(), title: title.clone(), sender, outgoing, text, ts, media, rename: false });
+            let sender_id = if group { sender.clone() } else { None };
+            rows.push(Ingest { id, chat: chat.clone(), title: title.clone(), sender, outgoing, text, ts, media, rename: false, sender_id });
         }
         rows.sort_by_key(|r| r.ts);
         let skip = rows.len().saturating_sub(HISTORY_PER_CHAT);
@@ -362,8 +369,9 @@ async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), S
                 } else {
                     Some(chat_id_of(&info.source.sender.to_string()))
                 };
+                let sender_id = (!outgoing && info.source.is_group).then(|| chat_id_of(&info.source.sender.to_string()));
                 let title = (!outgoing && !info.source.is_group && !push.is_empty()).then_some(push);
-                let body = Ingest { id: info.id.to_string(), chat, title, sender, outgoing, text, ts: 0, media, rename: false };
+                let body = Ingest { id: info.id.to_string(), chat, title, sender, outgoing, text, ts: 0, media, rename: false, sender_id };
                 post_ingest(&app, &owner, &account, &body).await;
                 if let Some(picked) = &picked {
                     save_media(&app, &ctx.client, &owner, &account, &body.id, picked).await;
@@ -442,6 +450,101 @@ async fn media(State(app): State<Shared>, Path((owner, account, id)): Path<(Stri
     ([(header::CONTENT_TYPE, mime)], bytes).into_response()
 }
 
+/// A JID the picture lookup may ask about: digits and the usual JID characters only.
+fn safe_jid(jid: &str) -> bool {
+    !jid.is_empty() && jid.len() <= 128 && jid.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'.' | b'-' | b'_' | b':'))
+}
+
+const AVATAR_TTL: u64 = 24 * 3600;
+const NO_AVATAR_TTL: u64 = 3 * 3600;
+
+fn fresh(path: &std::path::Path, ttl: u64) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age.as_secs() < ttl)
+}
+
+/// A profile picture (contact or group), kept on disk: a day for pictures, a few hours for "none".
+async fn avatar(State(app): State<Shared>, Path((owner, account, jid)): Path<(String, String, String)>) -> Response {
+    let not_found = || (StatusCode::NOT_FOUND, Json(json!({ "error": "no picture" }))).into_response();
+    if key_of(&owner, &account).is_err() || !safe_jid(&jid) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid jid" }))).into_response();
+    }
+    let jid = if jid.contains('@') { jid } else { format!("{jid}@s.whatsapp.net") };
+    let name: String = jid.chars().map(|c| if c == '@' || c == ':' { '_' } else { c }).collect();
+    let path = app.dir.join("avatars").join(&owner).join(&account).join(name);
+    let with = |suffix: &str| {
+        let mut p = path.clone().into_os_string();
+        p.push(suffix);
+        PathBuf::from(p)
+    };
+    let (none_marker, mime_path) = (with(".none"), with(".mime"));
+    if fresh(&path, AVATAR_TTL) {
+        if let Ok(bytes) = std::fs::read(&path) {
+            let mime = std::fs::read_to_string(&mime_path).unwrap_or_else(|_| "image/jpeg".into());
+            return ([(header::CONTENT_TYPE, mime)], bytes).into_response();
+        }
+    }
+    if fresh(&none_marker, NO_AVATAR_TTL) {
+        return not_found();
+    }
+    let live = app.live.lock().await.get(&key_of(&owner, &account).unwrap_or_default()).cloned();
+    let Some(live) = live else { return not_found() };
+    if live.state.lock().unwrap().state != "connected" {
+        return not_found();
+    }
+    let Ok(target): Result<Jid, _> = jid.parse() else { return not_found() };
+    let _one_at_a_time = app.avatar_gate.lock().await;
+    let request = if jid.ends_with("@g.us") {
+        ProfilePictureRequest::new(ProfilePictureTarget::Group(&target), ProfilePictureType::Preview)
+    } else {
+        ProfilePictureRequest::new(ProfilePictureTarget::Contact(&target), ProfilePictureType::Preview)
+    };
+    let found = match live.client.pictures().lookup(request).await {
+        Ok(outcome) => outcome.into_found(),
+        Err(e) => {
+            // A rate limit or a network error: answer "none" now, try again on the next request.
+            log::debug!("picture lookup for {jid} failed: {e}");
+            return not_found();
+        }
+    };
+    let mut saved: Option<(Vec<u8>, String)> = None;
+    if let Some(pic) = found {
+        if let Ok(resp) = app.http.get(&pic.url).send().await {
+            if resp.status().is_success() {
+                let mime = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("image/jpeg").to_string();
+                if let Ok(bytes) = resp.bytes().await {
+                    if !bytes.is_empty() && bytes.len() <= 2 * 1024 * 1024 {
+                        saved = Some((bytes.to_vec(), mime));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    match saved {
+        Some((bytes, mime)) => {
+            let _ = std::fs::write(&mime_path, &mime);
+            let _ = std::fs::write(&path, &bytes);
+            let _ = std::fs::remove_file(&none_marker);
+            ([(header::CONTENT_TYPE, mime)], bytes).into_response()
+        }
+        None => {
+            let _ = std::fs::write(&none_marker, b"");
+            not_found()
+        }
+    }
+}
+
 async fn remove(State(app): State<Shared>, Path((owner, account)): Path<(String, String)>) -> ApiResult<Json<Value>> {
     let key = key_of(&owner, &account)?;
     let live = app.live.lock().await.remove(&key);
@@ -451,6 +554,7 @@ async fn remove(State(app): State<Shared>, Path((owner, account)): Path<(String,
         }
     }
     let _ = std::fs::remove_dir_all(app.dir.join("media").join(&owner).join(&account));
+    let _ = std::fs::remove_dir_all(app.dir.join("avatars").join(&owner).join(&account));
     let path = app.dir.join(&owner).join(format!("{account}.db"));
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.clone().into_os_string();
@@ -475,6 +579,7 @@ async fn main() {
         server: std::env::var("VASYA_SERVER_URL").unwrap_or_else(|_| "http://127.0.0.1:8787".into()).trim_end_matches('/').to_string(),
         http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build().expect("http client"),
         live: Default::default(),
+        avatar_gate: Default::default(),
     });
     log::warn!("Personal WhatsApp links break WhatsApp's terms of service; the number can be banned.");
     let router = Router::new()
@@ -482,6 +587,7 @@ async fn main() {
         .route("/sessions/{owner}/{account}", get(state).delete(remove))
         .route("/sessions/{owner}/{account}/send", post(send))
         .route("/sessions/{owner}/{account}/media/{id}", get(media))
+        .route("/sessions/{owner}/{account}/avatar/{jid}", get(avatar))
         .layer(middleware::from_fn_with_state(app.clone(), auth))
         .with_state(app);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));

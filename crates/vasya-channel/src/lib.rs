@@ -131,6 +131,9 @@ pub struct Message {
     /// An attachment, when the provider kept one (fetch it from the provider's media route).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<MediaRef>,
+    /// The author's provider id (a JID, an address), when `sender` holds a display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_id: Option<String>,
 }
 /// What an attachment is, without its bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
