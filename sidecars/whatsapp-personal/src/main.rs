@@ -484,12 +484,30 @@ async fn send(State(app): State<Shared>, Path((owner, account)): Path<(String, S
         return fail(StatusCode::BAD_REQUEST, "invalid message");
     }
     let jid: Jid = b.to.parse().or_else(|_| fail(StatusCode::BAD_REQUEST, "invalid recipient"))?;
-    let sent = live
-        .client
-        .send_text(jid, b.text)
-        .await
-        .or_else(|e| fail(StatusCode::BAD_GATEWAY, format!("send failed: {e}")))?;
+    let _ = live.client.wait_for_session_ready(std::time::Duration::from_secs(40)).await;
+    let sent = match live.client.send_text(jid.clone(), b.text.clone()).await {
+        Ok(s) => s,
+        // A rejected or never-sent message was not delivered, so one repeat cannot duplicate it
+        // (covers a dropped link and a transient 400 right after a contact's session reset).
+        Err(e) if retryable_send_error(&e.to_string()) => {
+            log::warn!("text send to {jid} failed, retrying: {e}");
+            let _ = live.client.wait_for_session_ready(std::time::Duration::from_secs(40)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            live.client.send_text(jid.clone(), b.text).await.or_else(|e| {
+                log::error!("text send to {jid} failed again: {e}");
+                fail(StatusCode::BAD_GATEWAY, format!("send failed: {e}"))
+            })?
+        }
+        Err(e) => {
+            log::error!("text send to {jid} failed: {e}");
+            return fail(StatusCode::BAD_GATEWAY, format!("send failed: {e}"));
+        }
+    };
     Ok(Json(json!({ "message_id": sent.message_id.to_string() })))
+}
+
+fn retryable_send_error(e: &str) -> bool {
+    e.contains("not connected") || e.contains("server error response")
 }
 
 /// Send a file: the bytes are the request body, the rest (to, mime, name, caption) is in the query.
@@ -564,8 +582,8 @@ async fn send_media(State(app): State<Shared>, Path((owner, account)): Path<(Str
     let sent = match live.client.send_message(jid.clone(), message.clone()).await {
         Ok(s) => s,
         // Only a send that never left (link down) is repeated, so nothing is delivered twice.
-        Err(e) if e.to_string().contains("not connected") => {
-            log::warn!("file send hit a dropped link, retrying: {e}");
+        Err(e) if retryable_send_error(&e.to_string()) => {
+            log::warn!("file send to {jid} failed, retrying: {e}");
             let _ = live.client.wait_for_session_ready(std::time::Duration::from_secs(40)).await;
             live.client.send_message(jid, message).await.or_else(|e| fail(StatusCode::BAD_GATEWAY, format!("send failed: {e}")))?
         }

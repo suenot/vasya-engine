@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.11.3] - 2026-12-16
+
+### Fixed
+- A text message to WhatsApp no longer fails with "Internal server error" when WhatsApp answers `400 bad-request` or the link is down: the sidecar waits for the session and repeats a rejected send once (a rejected message was never delivered, so no duplicates). Failures are now logged with the recipient.
+
 ## [0.11.2] - 2026-12-16
 
 ### Fixed
