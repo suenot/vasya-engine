@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.14.3] - 2026-12-17
+
+### Fixed
+- **Marking a supergroup as read works again.** Supergroups are channels on the wire, but grammers lists them as groups, so the read request went out as `messages.readHistory` and Telegram answered `PEER_ID_INVALID` (502 to the client). The request type now follows the input peer, so supergroups and channels both use `channels.readHistory`.
+- **No warning for accounts without a Telegram client.** The chat store asked the Telegram client to list chats for WhatsApp, email and signed-out accounts too and logged "chat refresh failed" on every client connect. That case is now a debug line. vasya-server 0.3.3.
+
 ## [0.14.2] - 2026-12-17
 
 ### Fixed
