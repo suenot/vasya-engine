@@ -24,6 +24,12 @@ pub struct Chat {
     pub avatar_path: Option<String>,
     pub is_forum: bool,
     pub is_muted: bool,
+    /// Unix seconds of the last message; the list's sort key (additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message_date: Option<i64>,
+    /// 1-based position among pinned dialogs; absent when not pinned (additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<i32>,
 }
 
 // --- Messages (snake_case, mirrors commands/messages.rs) ----------------------

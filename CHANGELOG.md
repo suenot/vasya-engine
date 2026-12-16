@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-17
+
+### Added
+- **Chats and messages survive a restart.** vasya-server 0.3.0 keeps Telegram chats and the recently read message pages in `data_dir/store.db` (new crate `vasya-store`, SQLite). After a restart the chat list comes from it at once instead of a full dialog listing (4.2 s for 1611 chats on the reference machine), and an opened chat is read from it instead of from Telegram; the listing still runs in the background and corrects the cache. Live updates (new, edited and deleted messages, read marks from other devices) are written there as they arrive.
+- **Delta sync over GraphQL.** `query sync(since, epoch)` returns what changed after a cursor and `subscription changes(since, epoch)` streams it, chat and message rows in their REST shape. A client keeps one number and never reloads a full list after a reconnect; `resetRequired` tells it when its cursor is no longer valid. Scopes `chats:read` + `messages:read` (+ `events:read` for the subscription). See the vasya-server README.
+- Chat rows carry `lastMessageDate` (unix seconds) and `pinned` (1-based pin order), so a client can sort the list itself.
+- New event `telegram:read-inbox` (`accountId`, `chatId`, `maxId`, `stillUnreadCount`) when a chat is read on another device. Link previews in message events carry `webpage_url`, `webpage_site_name`, `webpage_title`, `webpage_description`.
+
+### Security
+- Message texts are now stored on the server's disk. Rows are encrypted with ChaCha20-Poly1305 under a key derived from the session master key; ids, dates and the change order are stored in clear. Logout deletes the account's rows.
+
 ## [0.13.4] - 2026-12-17
 ### Fixed
 - **No CORS warnings in Firefox.** With `VASYA_CORS_ORIGIN` set, vasya-server 0.2.4 answers a preflight with the request headers it was asked about instead of `Access-Control-Allow-Headers: *`. Browsers do not let `*` cover `Authorization`, so Firefox warned on every API call of the web client and said it would block them soon. A test checks the preflight.

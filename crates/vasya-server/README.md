@@ -318,6 +318,38 @@ curl -s -H "$TOK" -H 'content-type: application/json' \
   -d '{"query":"mutation { sendMessage(accountId: \"<uuid>\", chatId: <id>, text: \"via graphql\") { id date } }"}' $BASE/graphql
 ```
 
+### Sync: the chat cache and its change feed
+
+Telegram chats and recent message pages are kept in `data_dir/store.db`
+(SQLite, crate `vasya-store`). A restart serves the chat list and opened
+chats from it at once, and the dialog listing refreshes it in the background.
+Every write to it gets a number from one counter (`seq`), so a client keeps
+one cursor and asks only for what changed since:
+
+| Operation | What |
+|---|---|
+| `query sync(accountIds?, since = 0, epoch?, limit = 500)` | changes after `since`, oldest first, `limit` at most 2000 |
+| `subscription changes(accountIds?, since = 0, epoch?)` | the same pages: first the backlog, then one page per write |
+
+A page is `{ changes { seq accountId entity op chatId messageId data } seq hasMore resetRequired epoch }`.
+`entity` is `chat` or `message`, `op` is `upsert` or `delete`; `data` is
+the row in its REST shape (Chat in camelCase, Message in snake_case) and is
+null for a delete. Keep `seq` and `epoch` and send them back. When
+`resetRequired` is true (the database was recreated, or the cursor is older
+than the kept history), drop the local copy, read the chats again and go on
+from the page's `seq`. Without `accountIds` it covers every account of the
+caller that the key allows. Scopes: `chats:read` and `messages:read`; the
+subscription also needs `events:read`.
+
+Live Telegram updates (new, edited, deleted messages, read marks from other
+devices) are written to the store before they reach the event bus, so the
+feed and the old subscriptions agree. Email and WhatsApp keep their own
+stores and events for now.
+
+Message texts and chat rows are encrypted in the file (ChaCha20-Poly1305,
+key derived from the session master key); ids, dates and the change log
+order are not. Logout deletes the account's rows.
+
 ### Agent keys over GraphQL
 
 A `vk_...` agent key is a valid bearer for `POST /graphql` and for the WS
@@ -347,4 +379,6 @@ let ctx = vasya_server::build_context(app_manager.clone(), ServerOptions::new(
     AuthMode::embedded_with_random_token(), data_dir))?;
 // Update pumps: use vasya_core::events::MultiEventSink to emit to both the
 // webview (TauriEventSink) and ctx.events, then serve build_router(ctx) on 127.0.0.1.
+// Wrap that sink with ctx.persisting_sink(sink) so live updates reach the
+// store and the `changes` feed, as the standalone server does.
 ```

@@ -799,7 +799,7 @@ impl Store {
         let upper = match before {
             None if r.head => i64::MAX,
             None => return Ok(None),
-            Some(b) if b - 1 >= r.lo && (b - 1 <= r.hi || r.head) => b - 1,
+            Some(b) if b > r.lo && (b - 1 <= r.hi || r.head) => b - 1,
             Some(_) => return Ok(None),
         };
         let rows = query(

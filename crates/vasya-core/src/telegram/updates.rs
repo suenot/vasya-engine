@@ -8,7 +8,7 @@ use grammers_client::client::updates::UpdateStream;
 use grammers_client::types::{Media, Message as GrammersMessage, Update};
 use grammers_session::defs::PeerId;
 use grammers_tl_types as tl;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::{broadcast, RwLock};
 
@@ -42,16 +42,36 @@ impl UpdatesContext {
 }
 
 /// Media info included in real-time events (no file_path — not downloaded yet)
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaInfoEvent {
     pub media_type: String,
     pub file_size: Option<u64>,
     pub mime_type: Option<String>,
+    /// Link preview fields (additive): the same card the message list shows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webpage_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webpage_site_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webpage_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webpage_description: Option<String>,
+}
+
+/// The read position of an incoming dialog moved (read on another device,
+/// or by this app). `still_unread_count` is Telegram's own unread counter.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadInboxEvent {
+    pub account_id: String,
+    pub chat_id: i64,
+    pub max_id: i32,
+    pub still_unread_count: i32,
 }
 
 /// Events emitted to the frontend
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewMessageEvent {
     pub id: i32,
@@ -67,7 +87,7 @@ pub struct NewMessageEvent {
     pub media: Option<Vec<MediaInfoEvent>>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageEditedEvent {
     pub id: i32,
@@ -77,7 +97,7 @@ pub struct MessageEditedEvent {
     pub account_id: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageDeletedEvent {
     pub message_ids: Vec<i32>,
@@ -103,10 +123,26 @@ fn extract_media_info_for_event(media: &Media) -> MediaInfoEvent {
         Media::Photo(_) => (None, Some("image/jpeg".to_string())),
         _ => (None, None),
     };
+    let (webpage_url, webpage_site_name, webpage_title, webpage_description) = match media {
+        Media::WebPage(wp) => match &wp.raw.webpage {
+            tl::enums::WebPage::Page(page) => (
+                Some(page.url.clone()),
+                page.site_name.clone(),
+                page.title.clone(),
+                page.description.clone(),
+            ),
+            _ => (None, None, None, None),
+        },
+        _ => (None, None, None, None),
+    };
     MediaInfoEvent {
         media_type,
         file_size,
         mime_type,
+        webpage_url,
+        webpage_site_name,
+        webpage_title,
+        webpage_description,
     }
 }
 
@@ -292,6 +328,24 @@ fn handle_update(
                 std::mem::discriminant(&raw.raw)
             );
             match &raw.raw {
+                tl::enums::Update::ReadHistoryInbox(update) if update.top_msg_id.is_none() => {
+                    let event = ReadInboxEvent {
+                        account_id: account_id.to_string(),
+                        chat_id: PeerId::from(update.peer.clone()).bot_api_dialog_id(),
+                        max_id: update.max_id,
+                        still_unread_count: update.still_unread_count,
+                    };
+                    ctx.emit("telegram:read-inbox", &event);
+                }
+                tl::enums::Update::ReadChannelInbox(update) => {
+                    let event = ReadInboxEvent {
+                        account_id: account_id.to_string(),
+                        chat_id: PeerId::channel(update.channel_id).bot_api_dialog_id(),
+                        max_id: update.max_id,
+                        still_unread_count: update.still_unread_count,
+                    };
+                    ctx.emit("telegram:read-inbox", &event);
+                }
                 tl::enums::Update::PhoneCall(update) => {
                     tracing::info!(
                         "PhoneCall update received: {:?}",

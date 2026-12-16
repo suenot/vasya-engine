@@ -30,6 +30,7 @@ pub mod policy;
 pub mod providers;
 pub mod rate_limit;
 pub mod routes;
+pub mod sync_store;
 #[cfg(feature = "whatsapp")]
 pub mod whatsapp;
 
@@ -144,6 +145,33 @@ pub fn build_context(
 
     let events = Arc::new(BroadcastEventSink::new(options.events_capacity));
 
+    // The chat/message cache shares the master key with the other stores.
+    // Without the key the server still runs, just without cache and sync.
+    let store = match manager.master_key_provider().get_or_create() {
+        Ok(key) => match sync_store::open(&options.data_dir, &key) {
+            Ok(store) => Some(store),
+            Err(e) => {
+                tracing::warn!(error = %e, "chat cache unavailable; sync disabled");
+                None
+            }
+        },
+        Err(e) => {
+            tracing::warn!(error = %e, "master key unavailable; chat cache and sync disabled");
+            None
+        }
+    };
+    let (store_refresh, refresh_rx) = match &store {
+        Some(_) => {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            (Some(tx), Some(rx))
+        }
+        None => (None, None),
+    };
+    let updates_sink: Arc<dyn vasya_core::events::EventSink> = match &store {
+        Some(store) => sync_store::persisting_sink(events.clone(), store.clone(), store_refresh.clone()),
+        None => events.clone(),
+    };
+
     #[cfg(feature = "whatsapp")]
     let whatsapp = {
         let cloud = options
@@ -178,7 +206,7 @@ pub fn build_context(
     };
 
     // Cyclic: provider adapters call back into the context through a Weak.
-    Ok(Arc::new_cyclic(|weak| ServerContext {
+    let ctx = Arc::new_cyclic(|weak| ServerContext {
         manager,
         providers: {
             let registry = Arc::new(vasya_channel::ProviderRegistry::new());
@@ -223,7 +251,16 @@ pub fn build_context(
         media_dir,
         data_dir: options.data_dir,
         graphql_playground: options.graphql_playground,
-    }))
+        store,
+        store_refresh,
+        updates_sink,
+    });
+    // The refresher needs a runtime; outside one (a sync caller) new chats
+    // simply wait for the next listing.
+    if let (Some(rx), Ok(handle)) = (refresh_rx, tokio::runtime::Handle::try_current()) {
+        handle.spawn(sync_store::run_refresher(Arc::downgrade(&ctx), rx));
+    }
+    Ok(ctx)
 }
 
 /// The complete axum application (all /api/v1 routes + auth middleware).
