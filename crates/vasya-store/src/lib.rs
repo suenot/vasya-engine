@@ -267,6 +267,15 @@ fn listed_key(account: &str) -> String {
     format!("listed:{account}")
 }
 
+/// Seq of the last time the cache forgot an account's (no chat) or a
+/// chat's complete pages; pages fetched before it are not stored.
+fn forgot_key(account: &str, chat_id: Option<i64>) -> String {
+    match chat_id {
+        Some(chat_id) => format!("forgot:{account}:{chat_id}"),
+        None => format!("forgot:{account}"),
+    }
+}
+
 fn purged_key(account: &str) -> String {
     format!("purged:{account}")
 }
@@ -654,6 +663,31 @@ impl Store {
         Ok(false)
     }
 
+    /// A page fetched before its chat was removed, or before a failed live
+    /// update made the cache forget the chat's pages, may hold what changed
+    /// since: it is not stored.
+    fn page_fenced_out(
+        &self,
+        conn: &Connection,
+        account: &str,
+        chat_id: i64,
+        fence: i64,
+    ) -> Result<bool> {
+        if self.fenced_out(conn, account, fence)? {
+            return Ok(true);
+        }
+        let cleared = query_one(
+            conn,
+            "SELECT cleared FROM chats WHERE account = ? AND chat_id = ?",
+            &[text(account), int(chat_id)],
+            |st| Ok(st.read::<i64, _>(0)?),
+        )?
+        .unwrap_or(0);
+        let forgot = meta_i64(conn, &forgot_key(account, None))?
+            .max(meta_i64(conn, &forgot_key(account, Some(chat_id)))?);
+        Ok(fence < cleared.max(forgot))
+    }
+
     pub fn delete_chats(&self, account: &str, chat_ids: &[i64]) -> Result<Vec<Change>> {
         Ok(self
             .write(|tx| {
@@ -900,10 +934,10 @@ impl Store {
     ) -> Result<Vec<Change>> {
         Ok(self
             .write(|tx| {
-                if self.fenced_out(tx.conn, account, fence)? {
+                if self.page_fenced_out(tx.conn, account, chat_id, fence)? {
                     return Ok(());
                 }
-                let newer: HashSet<i64> = query(
+                let mut newer: HashSet<i64> = query(
                     tx.conn,
                     "SELECT msg_id FROM messages WHERE account = ? AND chat_id = ? AND seq > ?",
                     &[text(account), int(chat_id), int(fence)],
@@ -911,6 +945,16 @@ impl Store {
                 )?
                 .into_iter()
                 .collect();
+                // An account-wide deletion (chat 0) after the fence also
+                // covers this chat unless it is a channel.
+                if chat_id > CHANNEL_ID_CEILING {
+                    newer.extend(query(
+                        tx.conn,
+                        "SELECT msg_id FROM messages WHERE account = ? AND chat_id = 0 AND seq > ?",
+                        &[text(account), int(fence)],
+                        |st| Ok(st.read::<i64, _>(0)?),
+                    )?);
+                }
                 let ids: HashSet<i64> = rows.iter().map(|r| r.id).collect();
                 let min = rows.iter().map(|r| r.id).min();
                 let max = rows.iter().map(|r| r.id).max();
@@ -1081,6 +1125,8 @@ impl Store {
     ) -> Result<Vec<Change>> {
         Ok(self
             .write(|tx| {
+                // Whether a client may hold the message: the chat (or, without
+                // a chat, the account) was listed or has served history.
                 let known = match chat_id {
                     Some(c) => Self::get_range(tx.conn, account, c)?.is_some()
                         || query_one(
@@ -1089,8 +1135,24 @@ impl Store {
                             &[text(account), int(c)],
                             |_| Ok(()),
                         )?
+                        .is_some()
+                        || query_one(
+                            tx.conn,
+                            "SELECT 1 FROM messages WHERE account = ? AND chat_id = ? LIMIT 1",
+                            &[text(account), int(c)],
+                            |_| Ok(()),
+                        )?
                         .is_some(),
-                    None => meta_get(tx.conn, &listed_key(account))?.is_some(),
+                    None => {
+                        meta_get(tx.conn, &listed_key(account))?.is_some()
+                            || query_one(
+                                tx.conn,
+                                "SELECT 1 FROM messages WHERE account = ? LIMIT 1",
+                                &[text(account)],
+                                |_| Ok(()),
+                            )?
+                            .is_some()
+                    }
                 };
                 for &id in ids {
                     match chat_id {
@@ -1174,21 +1236,25 @@ impl Store {
 
     /// Forget the complete pages of one chat (or, without a chat, of the
     /// whole account) after a live update could not be stored: the next
-    /// read goes to Telegram and reconciles them.
+    /// read goes to Telegram and reconciles them. A page fetched before
+    /// this call is not stored when it arrives.
     pub fn forget_range(&self, account: &str, chat_id: Option<i64>) -> Result<()> {
-        let conn = self.lock()?;
-        match chat_id {
-            Some(chat_id) => exec(
-                &conn,
-                "DELETE FROM ranges WHERE account = ? AND chat_id = ?",
-                &[text(account), int(chat_id)],
-            )?,
-            None => exec(
-                &conn,
-                "DELETE FROM ranges WHERE account = ?",
-                &[text(account)],
-            )?,
-        };
+        self.write(|tx| {
+            match chat_id {
+                Some(chat_id) => exec(
+                    tx.conn,
+                    "DELETE FROM ranges WHERE account = ? AND chat_id = ?",
+                    &[text(account), int(chat_id)],
+                )?,
+                None => exec(
+                    tx.conn,
+                    "DELETE FROM ranges WHERE account = ?",
+                    &[text(account)],
+                )?,
+            };
+            let seq = tx.bump();
+            meta_set(tx.conn, &forgot_key(account, chat_id), &seq.to_string())
+        })?;
         Ok(())
     }
 
@@ -1208,6 +1274,16 @@ impl Store {
                 tx.conn,
                 "DELETE FROM meta WHERE k = ?",
                 &[text(&listed_key(account))],
+            )?;
+            let chats = format!("{}:", forgot_key(account, None));
+            exec(
+                tx.conn,
+                "DELETE FROM meta WHERE k = ? OR substr(k, 1, ?) = ?",
+                &[
+                    text(&forgot_key(account, None)),
+                    int(chats.len() as i64),
+                    text(&chats),
+                ],
             )?;
             let seq = tx.bump();
             meta_set(tx.conn, &purged_key(account), &seq.to_string())
@@ -1229,7 +1305,8 @@ impl Store {
     // --- sync ------------------------------------------------------------------
 
     /// Changes with `seq > since` for the given accounts, oldest first.
-    /// `epoch`: the epoch the caller's `since` belongs to (None = fresh).
+    /// `epoch`: the epoch the caller's `since` belongs to; only a fresh
+    /// read (`since` 0) may omit it.
     pub fn changes_since(
         &self,
         accounts: &[String],
@@ -1241,10 +1318,20 @@ impl Store {
         let conn = self.lock()?;
         let now = meta_i64(&conn, "seq")?;
         let floor = meta_i64(&conn, "floor")?;
+        // A cursor from before an account's purge misses the purge (it
+        // emits no changes), even when the account was added back since.
+        let mut purged_after = false;
+        if since > 0 {
+            for account in accounts {
+                purged_after |= meta_i64(&conn, &purged_key(account))? > since;
+            }
+        }
         let reset = since < 0
             || since > now
             || (since > 0 && since < floor)
-            || epoch.is_some_and(|e| e != cursor_epoch);
+            || (since > 0 && epoch.is_none())
+            || epoch.is_some_and(|e| e != cursor_epoch)
+            || purged_after;
         if reset || accounts.is_empty() {
             return Ok(ChangesPage {
                 changes: Vec::new(),

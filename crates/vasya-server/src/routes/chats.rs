@@ -204,13 +204,21 @@ async fn collect_chats(
 
 /// List an account's dialogs again in the background (no caller to
 /// authorize: the store refresher and the first cached read use it).
-pub(crate) async fn refresh_chats(ctx: &Arc<ServerContext>, account_id: &str) -> Result<usize, ApiError> {
+pub(crate) async fn refresh_chats(
+    ctx: &Arc<ServerContext>,
+    account_id: &str,
+) -> Result<usize, ApiError> {
     let wrapper = ctx
         .manager
         .get_client(account_id)
         .await
         .ok_or_else(|| ApiError::NotFound("Client not found for this account".into()))?;
-    Ok(collect_chats(ctx, &wrapper, account_id, false).await?.len())
+    let n = collect_chats(ctx, &wrapper, account_id, false).await?.len();
+    // The refresher tries again when the store could not keep the listing.
+    if ctx.store.is_some() && ctx.store_unsaved.lock().unwrap().contains(account_id) {
+        return Err(ApiError::internal("the chat list could not be saved"));
+    }
+    Ok(n)
 }
 
 /// Chats a reader can be served without Telegram: the persistent cache,

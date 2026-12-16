@@ -333,6 +333,12 @@ fn sync_accounts(
         Some(user) => user,
         None => auth_user(ctx)?,
     };
+    // A WebSocket keeps the key it connected with: check it is still valid.
+    if let Some(agent) = ctx.data_opt::<AgentIdentity>() {
+        if !sctx.agent_keys.is_active(&agent.key_id) {
+            return Err(ApiError::Unauthorized.into());
+        }
+    }
     let accounts = match requested {
         Some(list) => list,
         None => {
@@ -355,14 +361,23 @@ fn sync_accounts(
     Ok((user.0.clone(), accounts))
 }
 
-/// Re-checked by a change stream while it runs: Telegram still enabled and
-/// every account still the reader's.
-fn sync_alive(sctx: &Arc<ServerContext>, user: String, accounts: Vec<String>) -> crate::sync_store::Alive {
+/// Re-checked by a change stream while it runs: Telegram still enabled,
+/// every account still the reader's and the agent key (if any) not revoked
+/// or expired.
+fn sync_alive(
+    sctx: &Arc<ServerContext>,
+    user: String,
+    accounts: Vec<String>,
+    agent_key: Option<String>,
+) -> crate::sync_store::Alive {
     let weak = Arc::downgrade(sctx);
     Arc::new(move || {
         weak.upgrade().is_some_and(|c| {
             c.providers.ensure_enabled("telegram").is_ok()
                 && accounts.iter().all(|a| c.accounts.is_owner(&user, a))
+                && agent_key
+                    .as_deref()
+                    .is_none_or(|k| c.agent_keys.is_active(k))
         })
     })
 }
@@ -407,7 +422,9 @@ impl QueryRoot {
     ) -> Result<SyncPage> {
         let (_, accounts) = sync_accounts(ctx, account_ids, &["chats:read", "messages:read"])?;
         let store = sync_store_of(ctx)?;
-        let limit = limit.unwrap_or(crate::sync_store::SYNC_PAGE as i32).clamp(1, 2000) as usize;
+        let limit = limit
+            .unwrap_or(crate::sync_store::SYNC_PAGE as i32)
+            .clamp(1, 2000) as usize;
         let page = crate::sync_store::blocking(&store, move |s| {
             s.changes_since(&accounts, since, epoch.as_deref(), limit)
         })
@@ -662,10 +679,16 @@ impl MutationRoot {
             server_ctx(ctx),
             authorize(ctx, "messages:send", Some(&account_id))?,
         );
-        Ok(
-            routes::messages::send_message_op(sctx, user, &account_id, chat_id, text, topic_id, None)
-                .await?,
+        Ok(routes::messages::send_message_op(
+            sctx,
+            user,
+            &account_id,
+            chat_id,
+            text,
+            topic_id,
+            None,
         )
+        .await?)
     }
 
     async fn forward_messages(
@@ -1030,12 +1053,15 @@ impl SubscriptionRoot {
             &["events:read", "chats:read", "messages:read"],
         )?;
         let store = sync_store_of(ctx)?;
-        let alive = sync_alive(server_ctx(ctx), user, accounts.clone());
+        let agent_key = ctx.data_opt::<AgentIdentity>().map(|a| a.key_id.clone());
+        let alive = sync_alive(server_ctx(ctx), user, accounts.clone(), agent_key);
         // A page already queued when access ends is not delivered either.
         let still = alive.clone();
-        Ok(crate::sync_store::change_stream(store, accounts, since, epoch, alive)
-            .take_while(move |_| still())
-            .map(SyncPage::from))
+        Ok(
+            crate::sync_store::change_stream(store, accounts, since, epoch, alive)
+                .take_while(move |_| still())
+                .map(SyncPage::from),
+        )
     }
 
     /// `telegram:new-message` events for one account, optionally one chat.
@@ -1593,7 +1619,10 @@ mod tests {
                     .data(UserId("local".into())),
             )
             .await;
-        assert_eq!(response.data.into_json().unwrap()["sync"]["resetRequired"], true);
+        assert_eq!(
+            response.data.into_json().unwrap()["sync"]["resetRequired"],
+            true
+        );
     }
 
     #[tokio::test]
@@ -1606,7 +1635,9 @@ mod tests {
                     .data(UserId("local".into())),
             )
             .await;
-        assert!(response.errors[0].message.contains("belongs to another user"));
+        assert!(response.errors[0]
+            .message
+            .contains("belongs to another user"));
 
         let response = schema
             .execute(

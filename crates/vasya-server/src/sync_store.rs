@@ -209,6 +209,16 @@ pub async fn record_sent(ctx: &ServerContext, account_id: &str, msg: &Message) {
     .await;
     if let Err(e) = result {
         tracing::warn!(account_id, error = %e, "store: recording a sent message failed");
+        // The cached pages and the preview miss the sent message: fetch
+        // them again instead of serving them.
+        let account = account_id.to_string();
+        if let Err(e) = blocking(store, move |s| s.forget_range(&account, Some(chat_id))).await
+        {
+            tracing::warn!(account_id, error = %e, "store: forgetting cached pages failed");
+        }
+        if let Some(refresh) = &ctx.store_refresh {
+            let _ = refresh.send((account_id.to_string(), chat_id));
+        }
     }
 }
 
@@ -264,8 +274,12 @@ fn bump_chat(row: &mut ChatRow, id: i64, date: i64, preview: String, incoming: b
 }
 
 /// The chat's last message is gone: show the newest one still stored, or
-/// ask for a listing when none is.
+/// ask for a listing when none is. Only a cached newest page proves that
+/// the stored message is the newest one left.
 fn replace_last_message(store: &Store, account: &str, chat_id: i64) -> anyhow::Result<bool> {
+    if !store.range(account, chat_id)?.is_some_and(|r| r.head) {
+        return Ok(false);
+    }
     let Some((id, data)) = store.latest_message(account, chat_id)? else {
         return Ok(false);
     };
@@ -388,10 +402,11 @@ fn apply_event(store: &Store, event: &str, payload: Value) -> anyhow::Result<Vec
             // non-channel chat may hold it.
             let rows: Vec<ChatRow> = match chat {
                 Some(chat_id) => store.chat(&ev.account_id, chat_id)?.into_iter().collect(),
+                // Supergroups (listed as groups) number their own messages too.
                 None => store
                     .chats(&ev.account_id)?
                     .into_iter()
-                    .filter(|row| row.data["chatType"] != "channel")
+                    .filter(|row| row.chat_id > vasya_store::CHANNEL_ID_CEILING)
                     .collect(),
             };
             for row in rows {

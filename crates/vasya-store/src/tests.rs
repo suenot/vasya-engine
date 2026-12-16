@@ -129,7 +129,7 @@ fn reset_on_foreign_epoch_future_seq_or_below_floor() {
     assert!(r.reset_required);
     assert_eq!(r.seq, 4);
     assert!(
-        !s.changes_since(&accounts(), 3, None, 10)
+        !s.changes_since(&accounts(), 3, Some(&s.cursor_epoch(&accounts())), 10)
             .unwrap()
             .reset_required
     );
@@ -539,7 +539,10 @@ fn a_chat_removed_and_listed_again_resets_its_history_for_old_cursors() {
     let removed_at = s.seq().unwrap();
     s.replace_chats(ACC, &[chat(1, "a", 1), chat(2, "b", 3)], F)
         .unwrap(); // back
-    let page = s.changes_since(&accounts(), since, None, 50).unwrap();
+    let epoch = s.cursor_epoch(&accounts());
+    let page = s
+        .changes_since(&accounts(), since, Some(&epoch), 50)
+        .unwrap();
     let seen: Vec<_> = page
         .changes
         .iter()
@@ -550,7 +553,9 @@ fn a_chat_removed_and_listed_again_resets_its_history_for_old_cursors() {
         vec![(removed_at, 2, Op::Delete), (removed_at + 1, 2, Op::Upsert)]
     );
     // A cursor past the removal sees only the new row.
-    let page = s.changes_since(&accounts(), removed_at, None, 50).unwrap();
+    let page = s
+        .changes_since(&accounts(), removed_at, Some(&epoch), 50)
+        .unwrap();
     assert_eq!(page.changes.len(), 1);
     assert_eq!(page.changes[0].op, Op::Upsert);
 }
@@ -644,5 +649,140 @@ fn forgotten_ranges_refetch_every_page_once() {
             .changes
             .len(),
         4
+    );
+}
+
+#[test]
+fn a_page_fetched_before_its_chat_was_removed_is_dropped() {
+    let s = store();
+    s.replace_chats(ACC, &[chat(1, "a", 1), chat(2, "b", 2)], F)
+        .unwrap();
+    let fence = s.seq().unwrap();
+    s.replace_chats(ACC, &[chat(1, "a", 1)], F).unwrap(); // chat 2 removed
+    assert!(s
+        .put_page(ACC, 2, None, 50, &[msg(10, "old")], fence)
+        .unwrap()
+        .is_empty());
+    assert!(s.message(ACC, 2, 10).unwrap().is_none());
+    // Fetched after the removal: stored.
+    let fresh = s.seq().unwrap();
+    assert_eq!(
+        s.put_page(ACC, 2, None, 50, &[msg(10, "new")], fresh)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn a_page_fetched_before_the_cache_forgot_it_is_dropped() {
+    let s = store();
+    s.put_page(ACC, 1, None, 50, &[msg(10, "v1")], F).unwrap();
+    let fence = s.seq().unwrap();
+    s.forget_range(ACC, Some(1)).unwrap();
+    assert!(s
+        .put_page(ACC, 1, None, 50, &[msg(10, "stale")], fence)
+        .unwrap()
+        .is_empty());
+    assert!(s.range(ACC, 1).unwrap().is_none());
+    // Forgetting the whole account fences every chat of it.
+    s.put_page(ACC, 2, None, 50, &[msg(20, "x")], F).unwrap();
+    let fence = s.seq().unwrap();
+    s.forget_range(ACC, None).unwrap();
+    assert!(s
+        .put_page(ACC, 2, None, 50, &[msg(20, "stale")], fence)
+        .unwrap()
+        .is_empty());
+    assert!(s.range(ACC, 2).unwrap().is_none());
+    // A fetch started afterwards fills the cache again.
+    let fresh = s.seq().unwrap();
+    s.put_page(ACC, 1, None, 50, &[msg(10, "v2")], fresh)
+        .unwrap();
+    assert!(s.range(ACC, 1).unwrap().is_some());
+    assert_eq!(s.message(ACC, 1, 10).unwrap().unwrap()["text"], "v2");
+}
+
+#[test]
+fn a_page_does_not_bring_back_a_message_deleted_account_wide() {
+    let s = store();
+    s.replace_chats(ACC, &[chat(1, "a", 1)], F).unwrap();
+    let fence = s.seq().unwrap();
+    // Not stored yet: recorded under chat 0.
+    s.delete_messages(ACC, None, &[10]).unwrap();
+    s.put_page(
+        ACC,
+        1,
+        None,
+        50,
+        &[msg(11, "kept"), msg(10, "deleted")],
+        fence,
+    )
+    .unwrap();
+    assert!(s.message(ACC, 1, 10).unwrap().is_none());
+    assert!(s.message(ACC, 1, 11).unwrap().is_some());
+    // A channel numbers its own messages: its id 10 is another message.
+    let channel = CHANNEL_ID_CEILING - 5;
+    s.put_page(ACC, channel, None, 50, &[msg(10, "channel")], fence)
+        .unwrap();
+    assert!(s.message(ACC, channel, 10).unwrap().is_some());
+}
+
+#[test]
+fn deletions_are_remembered_for_history_served_without_a_listing() {
+    let s = store();
+    s.put_page(ACC, 1, None, 50, &[msg(10, "a")], F).unwrap();
+    // Id 5 is not stored, but the account served history: a client may hold it.
+    let changes = s.delete_messages(ACC, None, &[5]).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].chat_id, 0);
+    // A channel that is not listed and whose pages were forgotten on start-up.
+    let channel = CHANNEL_ID_CEILING - 5;
+    s.put_page(ACC, channel, None, 50, &[msg(10, "c")], F)
+        .unwrap();
+    s.forget_ranges().unwrap();
+    assert_eq!(
+        s.delete_messages(ACC, Some(channel), &[3]).unwrap().len(),
+        1
+    );
+    // An account that never served anything records nothing.
+    assert!(s.delete_messages("other", None, &[5]).unwrap().is_empty());
+}
+
+#[test]
+fn resuming_without_an_epoch_resets() {
+    let s = store();
+    s.upsert_chats(ACC, &[chat(1, "a", 1)]).unwrap();
+    let p = s.changes_since(&accounts(), 0, None, 10).unwrap();
+    assert!(
+        s.changes_since(&accounts(), p.seq, None, 10)
+            .unwrap()
+            .reset_required
+    );
+    assert!(
+        !s.changes_since(&accounts(), p.seq, Some(&p.epoch), 10)
+            .unwrap()
+            .reset_required
+    );
+}
+
+#[test]
+fn a_cursor_from_before_a_purge_resets_after_the_account_returns() {
+    let s = store();
+    s.replace_chats(ACC, &[chat(1, "a", 1)], F).unwrap();
+    let p = s.changes_since(&accounts(), 0, None, 10).unwrap();
+    s.purge_account(ACC).unwrap();
+    let fresh = s.seq().unwrap();
+    s.replace_chats(ACC, &[chat(2, "b", 1)], fresh).unwrap();
+    let r = s
+        .changes_since(&accounts(), p.seq, Some(&p.epoch), 10)
+        .unwrap();
+    assert!(r.reset_required);
+    // The cursor of the reset page is valid, and another account's purge
+    // does not reset it.
+    s.purge_account("other").unwrap();
+    assert!(
+        !s.changes_since(&accounts(), r.seq, Some(&r.epoch), 10)
+            .unwrap()
+            .reset_required
     );
 }

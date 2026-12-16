@@ -254,6 +254,16 @@ impl AgentKeyStore {
         ))
     }
 
+    /// Whether a key still works (exists, not revoked, not expired). Long
+    /// connections check it again before they serve more data.
+    pub fn is_active(&self, key_id: &str) -> bool {
+        self.keys
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|k| k.id == key_id && !k.revoked && k.expires_at.is_none_or(|exp| now() < exp))
+    }
+
     /// Keys owned by a user, hashes omitted by the caller (serialization
     /// of the full record is private to the store file).
     pub fn list_for(&self, user_id: &str) -> Vec<AgentKeyRecord> {
