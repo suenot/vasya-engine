@@ -44,8 +44,8 @@ pub async fn openapi_json() -> Json<serde_json::Value> {
             "post": op("Cloud API incoming messages (public, X-Hub-Signature-256)", "whatsapp") },
         "/api/v1/providers/{id}/enable": { "post": op("Enable a registered provider (admin, human session only)", "providers") },
         "/api/v1/providers/{id}/disable": { "post": op("Disable a provider for the whole server; sessions are kept (admin, human session only)", "providers") },
-        "/api/v1/health": { "get": { "summary": "Health check (no auth)", "tags": ["meta"],
-            "security": [], "responses": { "200": { "description": "OK" } } } },
+        "/api/v1/health": { "get": { "summary": "Health check and server version (no auth): {status, service, version}", "tags": ["meta"],
+            "security": [], "responses": { "200": { "description": "OK: {\"status\": \"ok\", \"service\": \"vasya-server\", \"version\": \"<semver>\"}" } } } },
         "/api/v1/events": { "get": op("SSE stream of realtime events (telegram:new-message, chat-loaded, …); ?account= filters to one account", "realtime") },
 
         "/api/v1/agent-keys": {

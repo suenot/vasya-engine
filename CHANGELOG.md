@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.13.3] - 2026-12-16
+
+### Added
+- **The server says its version.** `GET /api/v1/health` (no auth) answers `{"status": "ok", "service": "vasya-server", "version": "0.2.3"}`, and the startup line "vasya-server listening" carries the version, so a client screen or a log line maps to a release. The web app shows it in Settings.
+
 ## [0.13.2] - 2026-12-16
 
 ### Fixed

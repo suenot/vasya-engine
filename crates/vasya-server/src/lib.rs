@@ -638,7 +638,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(body_json(res).await["status"], "ok");
+        let body = body_json(res).await;
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["service"], "vasya-server");
+        assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
     }
 
     #[tokio::test]
