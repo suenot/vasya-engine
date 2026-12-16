@@ -3441,7 +3441,7 @@ dependencies = [
 
 [[package]]
 name = "vasya-channel-email"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "async-imap",
  "async-trait",
@@ -3460,7 +3460,7 @@ dependencies = [
 
 [[package]]
 name = "vasya-channel-whatsapp"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "async-trait",
  "hmac",
@@ -3502,7 +3502,7 @@ dependencies = [
 
 [[package]]
 name = "vasya-server"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "async-graphql",

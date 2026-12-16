@@ -422,6 +422,9 @@ impl QueryRoot {
     ) -> Result<SyncPage> {
         let (_, accounts) = sync_accounts(ctx, account_ids, &["chats:read", "messages:read"])?;
         let store = sync_store_of(ctx)?;
+        // An account the store never listed (first start, rebuilt cache)
+        // gets its listing now; it reaches the reader as later pages.
+        crate::sync_store::prime_listings(server_ctx(ctx), &accounts).await;
         let limit = limit
             .unwrap_or(crate::sync_store::SYNC_PAGE as i32)
             .clamp(1, 2000) as usize;
@@ -1053,6 +1056,7 @@ impl SubscriptionRoot {
             &["events:read", "chats:read", "messages:read"],
         )?;
         let store = sync_store_of(ctx)?;
+        crate::sync_store::prime_listings(server_ctx(ctx), &accounts).await;
         let agent_key = ctx.data_opt::<AgentIdentity>().map(|a| a.key_id.clone());
         let alive = sync_alive(server_ctx(ctx), user, accounts.clone(), agent_key);
         // A page already queued when access ends is not delivered either.
