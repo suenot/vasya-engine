@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-17
+
+### Fixed
+- **A client that only follows the change feed now gets the chat list on a fresh cache.** On a first start, after the cache was rebuilt, or for an account added later, the store stayed empty until something called the REST chat list, so `sync` and `changes` returned nothing. Both now ask for a dialog listing of every requested account the store has never listed; the chats reach the reader as the next pages (about 5 s for 1611 chats on the reference machine). vasya-server 0.3.1.
+
 ## [0.14.0] - 2026-12-17
 
 ### Added

@@ -212,8 +212,7 @@ pub async fn record_sent(ctx: &ServerContext, account_id: &str, msg: &Message) {
         // The cached pages and the preview miss the sent message: fetch
         // them again instead of serving them.
         let account = account_id.to_string();
-        if let Err(e) = blocking(store, move |s| s.forget_range(&account, Some(chat_id))).await
-        {
+        if let Err(e) = blocking(store, move |s| s.forget_range(&account, Some(chat_id))).await {
             tracing::warn!(account_id, error = %e, "store: forgetting cached pages failed");
         }
         if let Some(refresh) = &ctx.store_refresh {
@@ -566,6 +565,38 @@ pub async fn run_refresher(ctx: Weak<ServerContext>, mut rx: RefreshRx) {
                 }
             }
         }
+    }
+}
+
+/// Accounts the store has never listed: a first start, a rebuilt cache or
+/// an account added since. Nothing else may ask for their listing when the
+/// reader only follows the feed.
+pub fn unlisted(store: &Store, accounts: &[String]) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for account in accounts {
+        if !store.has_chats(account)? {
+            out.push(account.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// Ask the refresher to list every account a feed reader follows that the
+/// store has not listed yet; the changes then reach the reader as pages.
+/// The refresher drops repeats, and an id without a Telegram client is
+/// not retried.
+pub async fn prime_listings(ctx: &ServerContext, accounts: &[String]) {
+    let (Some(store), Some(refresh)) = (ctx.store.as_ref(), ctx.store_refresh.as_ref()) else {
+        return;
+    };
+    let accounts = accounts.to_vec();
+    match blocking(store, move |s| unlisted(s, &accounts)).await {
+        Ok(list) => {
+            for account in list {
+                let _ = refresh.send((account, 0));
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "store: checking for unlisted accounts failed"),
     }
 }
 
@@ -1014,5 +1045,18 @@ mod tests {
             .await
             .unwrap();
         assert!(end.is_none());
+    }
+
+    #[test]
+    fn only_accounts_never_listed_need_a_listing() {
+        let store = store_with_chat();
+        let accounts = vec!["acc".to_string(), "fresh".to_string()];
+        assert_eq!(
+            unlisted(&store, &accounts).unwrap(),
+            vec!["fresh".to_string()]
+        );
+        // An empty listing still counts: the account has no chats.
+        store.replace_chats("fresh", &[], i64::MAX).unwrap();
+        assert!(unlisted(&store, &accounts).unwrap().is_empty());
     }
 }
