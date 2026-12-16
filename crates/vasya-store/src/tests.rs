@@ -614,6 +614,20 @@ fn a_cursor_belongs_to_its_account_set() {
 }
 
 #[test]
+fn forgetting_one_chat_keeps_the_other_pages() {
+    let s = store();
+    s.put_page(ACC, 1, None, 2, &[msg(50, "e"), msg(40, "d")], F)
+        .unwrap();
+    s.put_page(ACC, 2, None, 2, &[msg(9, "x"), msg(8, "y")], F)
+        .unwrap();
+    s.forget_range(ACC, Some(1)).unwrap();
+    assert!(s.cached_page(ACC, 1, None, 2).unwrap().is_none());
+    assert!(s.cached_page(ACC, 2, None, 2).unwrap().is_some());
+    s.forget_range(ACC, None).unwrap();
+    assert!(s.cached_page(ACC, 2, None, 2).unwrap().is_none());
+}
+
+#[test]
 fn forgotten_ranges_refetch_every_page_once() {
     let s = store();
     s.put_page(ACC, 1, None, 2, &[msg(50, "e"), msg(40, "d")], F)

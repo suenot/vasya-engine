@@ -1172,6 +1172,26 @@ impl Store {
         Ok(())
     }
 
+    /// Forget the complete pages of one chat (or, without a chat, of the
+    /// whole account) after a live update could not be stored: the next
+    /// read goes to Telegram and reconciles them.
+    pub fn forget_range(&self, account: &str, chat_id: Option<i64>) -> Result<()> {
+        let conn = self.lock()?;
+        match chat_id {
+            Some(chat_id) => exec(
+                &conn,
+                "DELETE FROM ranges WHERE account = ? AND chat_id = ?",
+                &[text(account), int(chat_id)],
+            )?,
+            None => exec(
+                &conn,
+                "DELETE FROM ranges WHERE account = ?",
+                &[text(account)],
+            )?,
+        };
+        Ok(())
+    }
+
     /// Remove everything of one account (logout), in one transaction. Emits
     /// no changes: the account leaves its clients' account set, which resets
     /// their cursors. Fetches fenced before the purge are dropped.

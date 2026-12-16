@@ -413,6 +413,21 @@ fn apply_event(store: &Store, event: &str, payload: Value) -> anyhow::Result<Vec
     Ok(hints)
 }
 
+/// A live update could not be stored: make the cache fetch what it covers
+/// again instead of serving a state that misses it.
+fn recover(store: &Store, refresh: Option<&RefreshTx>, payload: &Value) {
+    let Some(account) = payload["accountId"].as_str() else {
+        return;
+    };
+    let chat = payload["chatId"].as_i64().filter(|&c| c != 0);
+    if let Err(e) = store.forget_range(account, chat) {
+        tracing::warn!(account_id = account, error = %e, "store: forgetting cached pages failed");
+    }
+    if let Some(refresh) = refresh {
+        let _ = refresh.send((account.to_string(), chat.unwrap_or(0)));
+    }
+}
+
 /// Event sink decorator. Persisted kinds go to a writer thread, which
 /// commits them to the store and only then forwards them, so a client that
 /// reacts to an event by reading the cache sees it; the update pump never
@@ -463,7 +478,8 @@ pub fn persisting_sink(
                         }
                     }
                     Err(e) => {
-                        tracing::warn!(event, error = %e, "store: persisting an event failed")
+                        tracing::warn!(event, error = %e, "store: persisting an event failed");
+                        recover(&store, refresh.as_ref(), &payload);
                     }
                 }
                 forward.emit(&event, payload);
