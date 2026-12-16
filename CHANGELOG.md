@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-17
+
+### Fixed
+- **A malformed account id is no longer claimed.** Any account route claimed a free id on first use, even one no session could have (for example an id with quotes or spaces from a broken client URL). The claimed id then showed up in the account list, took part in sync, and could not be logged out (500 `Invalid account ID`). Such ids now get 400 `not an account id`, and ids claimed by older builds are dropped from `accounts.json` at start. Account ids are at most 128 ASCII letters, digits, `-` and `_`. vasya-server 0.3.2.
+
 ## [0.14.1] - 2026-12-17
 
 ### Fixed
