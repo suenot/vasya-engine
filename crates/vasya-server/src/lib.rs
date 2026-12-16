@@ -231,6 +231,18 @@ pub fn build_router(ctx: Arc<ServerContext>) -> axum::Router {
     routes::api_router(ctx)
 }
 
+/// CORS for the one browser origin of the web client (`VASYA_CORS_ORIGIN`).
+/// Request headers are mirrored from the preflight instead of `*`: browsers
+/// do not let a `*` wildcard cover `Authorization` (Firefox warns on every
+/// call and will block them), and a fixed list would go stale whenever a
+/// route reads a new header (x-file-name, x-caption, x-csrf-token, ...).
+pub fn cors_layer(origin: axum::http::HeaderValue) -> tower_http::cors::CorsLayer {
+    tower_http::cors::CorsLayer::new()
+        .allow_origin(origin)
+        .allow_methods(tower_http::cors::Any)
+        .allow_headers(tower_http::cors::AllowHeaders::mirror_request())
+}
+
 /// Load sessions from disk and start an update pump (events → bus) for each.
 /// Standalone-server boot path; returns the loaded account ids.
 pub async fn start_existing_sessions(ctx: &ServerContext) -> Result<Vec<String>> {
@@ -628,6 +640,38 @@ mod tests {
             let bytes = res.into_body().collect().await.unwrap().to_bytes();
             assert!(!String::from_utf8_lossy(&bytes).contains("private-translation-token"));
         }
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_names_authorization() {
+        let origin = "http://127.0.0.1:8791";
+        let (_dir, app) = test_app("tok");
+        let app = app.layer(cors_layer(axum::http::HeaderValue::from_static(origin)));
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/api/v1/accounts")
+                    .header("origin", origin)
+                    .header("access-control-request-method", "GET")
+                    .header(
+                        "access-control-request-headers",
+                        "authorization,x-file-name",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let h = res.headers();
+        assert_eq!(h["access-control-allow-origin"], origin);
+        let allowed = h["access-control-allow-headers"]
+            .to_str()
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(allowed.contains("authorization"), "{allowed}");
+        assert!(allowed.contains("x-file-name"), "{allowed}");
     }
 
     #[tokio::test]
