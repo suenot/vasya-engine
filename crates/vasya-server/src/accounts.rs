@@ -17,14 +17,21 @@ use anyhow::{Context, Result};
 
 use crate::error::ApiError;
 
-/// Strings a client produces when it formats a missing id: "None" (Python,
-/// Rust Debug), "null", "undefined", "NaN" (JavaScript). Never real account ids,
-/// so they are never claimed.
+/// Ids that are never real account ids, so they are never claimed: strings a
+/// client produces when it formats a missing id ("None" from Python or Rust
+/// Debug; "null", "undefined", "NaN" from JavaScript), and malformed ids that
+/// no session could have (account ids are at most 128 ASCII letters, digits,
+/// `-` and `_`). A claim of a malformed id could not be logged out.
 fn is_placeholder_id(account_id: &str) -> bool {
-    matches!(
-        account_id.to_ascii_lowercase().as_str(),
-        "none" | "null" | "undefined" | "nan"
-    )
+    account_id.is_empty()
+        || account_id.len() > 128
+        || !account_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        || matches!(
+            account_id.to_ascii_lowercase().as_str(),
+            "none" | "null" | "undefined" | "nan"
+        )
 }
 
 pub struct AccountStore {
@@ -52,7 +59,8 @@ impl AccountStore {
             pending: Mutex::new(HashMap::new()),
             on_claim: OnceLock::new(),
         };
-        // Older builds claimed placeholder ids such as "None"; drop them.
+        // Older builds claimed placeholder ids such as "None" and malformed
+        // ids; drop them.
         let before = owners.len();
         owners.retain(|account_id, _| !is_placeholder_id(account_id));
         if owners.len() != before {
@@ -101,9 +109,9 @@ impl AccountStore {
             Some(_) => Err(ApiError::Forbidden(
                 "This account belongs to another user".into(),
             )),
-            None if is_placeholder_id(account_id) => Err(ApiError::BadRequest(format!(
-                "'{account_id}' is not an account id"
-            ))),
+            None if is_placeholder_id(account_id) => {
+                Err(ApiError::BadRequest("not an account id".into()))
+            }
             None => {
                 self.before_claim(account_id)?;
                 owners.insert(account_id.to_string(), user_id.to_string());
@@ -245,7 +253,19 @@ mod tests {
     #[test]
     fn placeholder_ids_are_never_claimed() {
         let (_dir, store) = temp_store();
-        for id in ["None", "null", "undefined", "NaN", "NONE"] {
+        let long = "a".repeat(129);
+        for id in [
+            "None",
+            "null",
+            "undefined",
+            "NaN",
+            "NONE",
+            "",
+            "'acc-1'",
+            "acc 1",
+            "acc/1",
+            long.as_str(),
+        ] {
             assert!(matches!(
                 store.ensure_access("alice", id),
                 Err(ApiError::BadRequest(_))
@@ -258,12 +278,17 @@ mod tests {
     fn open_drops_stored_placeholder_ids() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("accounts.json");
-        std::fs::write(&path, r#"{"None":"alice","acc-1":"alice"}"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"None":"alice","'acc-1'":"alice","acc-1":"alice"}"#,
+        )
+        .unwrap();
         let store = AccountStore::open(path.clone()).unwrap();
         assert_eq!(store.list_for("alice"), vec!["acc-1"]);
         let saved: HashMap<String, String> =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(!saved.contains_key("None"));
+        assert!(!saved.contains_key("'acc-1'"));
     }
 
     #[test]
