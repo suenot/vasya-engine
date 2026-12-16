@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-16
+
+### Fixed
+- **Placeholder account ids are no longer claimed.** A request to `/accounts/None/...` made `None` a permanent account of the caller, so `GET /accounts` listed it and clients sent calls to it. vasya-server 0.2.2 answers 400 for `None`, `null`, `undefined` and `NaN` (any case) and drops such entries from the account store when it starts.
+- Tab and folder records in REST bodies may omit `account_id`: the server takes it from the path. Before, such a body got 422.
+
 ## [0.13.1] - 2026-12-16
 
 ### Fixed

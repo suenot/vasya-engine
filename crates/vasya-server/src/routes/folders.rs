@@ -101,10 +101,11 @@ pub(crate) async fn save_folder_op(
     ctx: &ServerContext,
     user: &UserId,
     account_id: &str,
-    folder: FolderRecord,
+    mut folder: FolderRecord,
 ) -> Result<(), ApiError> {
     check(ctx, user, account_id)?;
     validate_sort_order(folder.sort_order)?;
+    folder.account_id = account_id.to_string();
 
     let path = store_path(ctx, &user.0, account_id, "folders");
     let mut folders: Vec<FolderRecord> = read_list(&path).await?;
@@ -168,11 +169,12 @@ pub(crate) async fn save_tabs_op(
     ctx: &ServerContext,
     user: &UserId,
     account_id: &str,
-    tabs: Vec<TabRecord>,
+    mut tabs: Vec<TabRecord>,
 ) -> Result<(), ApiError> {
     check(ctx, user, account_id)?;
-    for tab in &tabs {
+    for tab in &mut tabs {
         validate_sort_order(tab.sort_order)?;
+        tab.account_id = account_id.to_string();
     }
     let path = store_path(ctx, &user.0, account_id, "tabs");
     write_list(&path, &tabs).await

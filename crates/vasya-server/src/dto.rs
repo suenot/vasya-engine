@@ -113,6 +113,8 @@ pub struct ForumTopic {
 #[graphql(input_name = "FolderInput")]
 pub struct FolderRecord {
     pub id: String,
+    /// Optional in REST bodies: the server takes it from the path.
+    #[serde(default)]
     pub account_id: String,
     pub name: String,
     pub icon: Option<String>,
@@ -127,6 +129,8 @@ pub struct FolderRecord {
 #[graphql(input_name = "TabInput")]
 pub struct TabRecord {
     pub id: String,
+    /// Optional in REST bodies: the server takes it from the path.
+    #[serde(default)]
     pub account_id: String,
     pub visible: bool,
     pub sort_order: i32,

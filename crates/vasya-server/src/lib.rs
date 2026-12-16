@@ -308,6 +308,42 @@ mod tests {
         (dir, build_router(ctx))
     }
 
+    #[tokio::test]
+    async fn tab_records_take_the_account_from_the_path_and_placeholders_are_refused() {
+        let (_dir, app) = test_app("tok");
+        let call = |method: &'static str, path: &'static str, body: &'static str| {
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("authorization", "Bearer tok")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        // Records may omit account_id: the path names the account.
+        let saved = call(
+            "PUT",
+            "/api/v1/accounts/acc-1/tabs",
+            r#"[{"id":"all","visible":true,"sort_order":0}]"#,
+        )
+        .await;
+        assert_eq!(saved.status(), StatusCode::NO_CONTENT);
+        let tabs = body_json(call("GET", "/api/v1/accounts/acc-1/tabs", "").await).await;
+        assert_eq!(tabs[0]["account_id"], "acc-1");
+        // A placeholder id is refused and never becomes an account.
+        let none = call("GET", "/api/v1/accounts/None/folders", "").await;
+        assert_eq!(none.status(), StatusCode::BAD_REQUEST);
+        let accounts = body_json(call("GET", "/api/v1/accounts", "").await).await;
+        assert!(!accounts.to_string().contains("None"));
+    }
+
     async fn body_json(response: axum::response::Response) -> serde_json::Value {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
