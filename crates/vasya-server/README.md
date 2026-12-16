@@ -337,8 +337,11 @@ the row in its REST shape (Chat in camelCase, Message in snake_case) and is
 null for a delete. Keep `seq` and `epoch` and send them back. When
 `resetRequired` is true (the database was recreated, or the cursor is older
 than the kept history, or it was issued for another set of accounts), drop
-the local copy, read the chats again and go on from the page's `seq`. The
-epoch is opaque: compare it only for equality. Without `accountIds` it
+the local copy and sync again from `since: 0` with the new epoch: that
+baseline returns every row the store holds, chats and messages, and its last
+page's `seq` is the new cursor. Messages the store no longer holds are
+fetched on demand as before. The epoch is opaque: compare it only for
+equality. Without `accountIds` it
 covers every account of the caller that the key allows. Scopes: `chats:read`
 and `messages:read`; the subscription also needs `events:read`. Both refuse
 while the Telegram provider is disabled, and a subscription ends when it is

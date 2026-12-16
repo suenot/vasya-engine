@@ -10,7 +10,7 @@
 - Chat rows carry `lastMessageDate` (unix seconds), `lastMessageId` and `pinned` (1-based pin order), so a client can sort the list itself.
 - The cache stays right under concurrent writes: a dialog listing or message page fetched from Telegram never undoes a live update that landed while it was in flight, a deleted message is remembered even when its page was never cached, the newest page also removes rows above it, a reply to an older message no longer moves the chat preview, an edit or a deletion of the last message updates the preview, and a partial read no longer zeroes the unread counter.
 - Live events are published after they are stored, so a client that reacts to an event by calling `sync` already sees it.
-- A sync cursor is tied to the account set it was issued for; a cursor reused with other accounts gets `resetRequired`. A cleared or re-listed chat tells old cursors to drop its messages.
+- A sync cursor is tied to the account set it was issued for; a cursor reused with other accounts gets `resetRequired`. A cleared or re-listed chat tells old cursors to drop its messages. After a reset, `sync(since: 0)` is the baseline for chats and messages alike.
 - New event `telegram:read-inbox` (`accountId`, `chatId`, `maxId`, `stillUnreadCount`) when a chat is read on another device. Link previews in message events carry `webpage_url`, `webpage_site_name`, `webpage_title`, `webpage_description`.
 
 ### Security
