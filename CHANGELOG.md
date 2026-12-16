@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-16
+
+### Added
+- **Unread counters for WhatsApp personal chats**, kept by the engine: live incoming messages add one; reading the chat here (`POST /api/v1/whatsapp/accounts/{acc}/chats/{chat}/read`), reading or marking it unread on the phone (sidecar 0.6.0 follows the phone's read marks), or answering clears it. `GET /api/v1/whatsapp/accounts/{acc}/unread` lists the non-zero counters. Messages that arrived before this version are not counted, and no read receipt is sent to WhatsApp when a chat is opened here.
+
 ## [0.12.1] - 2026-12-16
 
 ### Changed

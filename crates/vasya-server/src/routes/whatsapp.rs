@@ -220,6 +220,25 @@ pub async fn media(
     ))
 }
 
+/// Unread counters of the chats of a personal account (human session only).
+pub async fn unread(
+    State(ctx): State<Arc<ServerContext>>,
+    Extension(user): Extension<UserId>,
+    Path(acc): Path<String>,
+) -> Result<Json<std::collections::BTreeMap<String, u32>>, ApiError> {
+    provider(&ctx)?.personal_unread(&user.0, &acc).await.map(Json).map_err(provider_error)
+}
+
+/// The owner opened a chat: reset its unread counter (human session only).
+pub async fn mark_read(
+    State(ctx): State<Arc<ServerContext>>,
+    Extension(user): Extension<UserId>,
+    Path((acc, chat)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    provider(&ctx)?.personal_mark_read(&user.0, &acc, &chat).await.map_err(provider_error)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
 /// Send a file from a personal account: raw body, metadata in headers (x-file-name and x-caption are
 /// percent-encoded), the same contract as Telegram's media route.
 pub async fn send_media(

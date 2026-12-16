@@ -182,6 +182,9 @@ pub struct IngestMessage {
     /// The author's JID, when `sender` is a push name.
     #[serde(default)]
     pub sender_id: Option<String>,
+    /// With `rename`: a read mark instead of a title. 0 = the chat was read, n > 0 = marked unread.
+    #[serde(default)]
+    pub unread: Option<u32>,
 }
 
 /// Chat id used in our store: the phone number for direct chats, the full JID otherwise.

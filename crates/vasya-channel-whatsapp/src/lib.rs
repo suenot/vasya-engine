@@ -495,6 +495,10 @@ impl WhatsAppProvider {
         if m.id.is_empty() || m.id.len() > 128 || m.chat.is_empty() || m.chat.len() > 128 || m.chat.chars().any(char::is_control) {
             return Err(invalid("invalid message"));
         }
+        if let (true, Some(n)) = (m.rename, m.unread) {
+            self.adjust_unread(owner, account, &m.chat, |u| *u = if n == 0 { 0 } else { (*u).max(n) }).await?;
+            return Ok(());
+        }
         if m.rename && m.title.is_none() && m.sender_id.is_some() {
             // "The only other member of this two-person group is this JID": messages stored with just a
             // name learn the id when exactly one such name is in the chat.
@@ -536,8 +540,37 @@ impl WhatsAppProvider {
             media: m.media,
             sender_id: m.sender_id,
         };
-        record_incoming(&self.store, &self.write_lock, &self.notifier, owner, account, &m.chat, m.title.as_deref(), msg).await;
+        let (live, outgoing, chat) = (m.ts <= 0, m.outgoing, m.chat.clone());
+        let stored = record_incoming(&self.store, &self.write_lock, &self.notifier, owner, account, &m.chat, m.title.as_deref(), msg).await;
+        if stored && live {
+            // Live only: history rows must not bring back what was read long ago. Answering reads the chat.
+            self.adjust_unread(owner, account, &chat, |u| if outgoing { *u = 0 } else { *u = u.saturating_add(1) }).await?;
+        }
         Ok(())
+    }
+
+    async fn adjust_unread(&self, owner: &str, account: &str, chat: &str, f: impl FnOnce(&mut u32)) -> Result<(), ProviderError> {
+        let _g = self.write_lock.lock().await;
+        let mut acct = self.load(owner, account)?;
+        if let Some(c) = acct.chats.get_mut(chat) {
+            let before = c.unread;
+            f(&mut c.unread);
+            if c.unread != before {
+                self.store.save(owner, account, &acct).map_err(store_err)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Unread incoming messages per chat of a personal account (chats with none are left out).
+    pub async fn personal_unread(&self, user: &str, account: &str) -> Result<std::collections::BTreeMap<String, u32>, ProviderError> {
+        let a = self.load(&owner_key(user), account)?;
+        Ok(a.chats.iter().filter(|(_, c)| c.unread > 0).map(|(k, c)| (k.clone(), c.unread)).collect())
+    }
+
+    /// The owner opened the chat: its unread counter goes to zero (no read receipt is sent to WhatsApp).
+    pub async fn personal_mark_read(&self, user: &str, account: &str, chat: &str) -> Result<(), ProviderError> {
+        self.adjust_unread(&owner_key(user), account, chat, |u| *u = 0).await
     }
 
     /// Merge an exported chat into the account. Re-importing the same file
@@ -985,7 +1018,7 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
         p.set_notifier(Arc::new(move |e| sink.lock().unwrap().push(e)));
-        let m = |id: &str, out: bool| IngestMessage { id: id.into(), chat: "79001112233".into(), title: Some("Ivan".into()), sender: Some("Ivan".into()), outgoing: out, text: "yo".into(), ts: 0, media: None, rename: false, sender_id: None };
+        let m = |id: &str, out: bool| IngestMessage { id: id.into(), chat: "79001112233".into(), title: Some("Ivan".into()), sender: Some("Ivan".into()), outgoing: out, text: "yo".into(), ts: 0, media: None, rename: false, sender_id: None, unread: None };
         p.personal_ingest(&owner, &a.account_id, m("A", false)).await.unwrap();
         p.personal_ingest(&owner, &a.account_id, m("A", false)).await.unwrap(); // duplicate
         p.personal_ingest(&owner, &a.account_id, m("B", true)).await.unwrap();
@@ -999,21 +1032,21 @@ mod tests {
         assert!(p.personal_ingest(&owner_key("u2"), &a.account_id, m("C", false)).await.is_err());
 
         // A title-only push renames an existing chat and never creates an empty one.
-        let rename = |chat: &str, title: &str| IngestMessage { id: "rename".into(), chat: chat.into(), title: Some(title.into()), sender: None, outgoing: false, text: String::new(), ts: 0, media: None, rename: true, sender_id: None };
+        let rename = |chat: &str, title: &str| IngestMessage { id: "rename".into(), chat: chat.into(), title: Some(title.into()), sender: None, outgoing: false, text: String::new(), ts: 0, media: None, rename: true, sender_id: None, unread: None };
         p.personal_ingest(&owner, &a.account_id, rename("79001112233", "Ivan Petrov")).await.unwrap();
         p.personal_ingest(&owner, &a.account_id, rename("120363@g.us", "Group")).await.unwrap();
         let chats = p.list_chats(&Caller::new("u1"), &AccountId(a.account_id.clone()), page()).await.unwrap();
         assert_eq!(chats.len(), 1, "a rename does not create chats");
         assert_eq!(chats[0].title, "Ivan Petrov");
         // An attachment is described on the message and only known ones reach the sidecar.
-        let photo = IngestMessage { id: "P1".into(), chat: "79001112233".into(), title: None, sender: Some("Ivan".into()), outgoing: false, text: String::new(), ts: 0, media: Some(vasya_channel::MediaRef { kind: "image".into(), mime: Some("image/jpeg".into()), name: None, size: Some(3) }), rename: false, sender_id: None };
+        let photo = IngestMessage { id: "P1".into(), chat: "79001112233".into(), title: None, sender: Some("Ivan".into()), outgoing: false, text: String::new(), ts: 0, media: Some(vasya_channel::MediaRef { kind: "image".into(), mime: Some("image/jpeg".into()), name: None, size: Some(3) }), rename: false, sender_id: None, unread: None };
         p.personal_ingest(&owner, &a.account_id, photo).await.unwrap();
         let with_media = p.history(&Caller::new("u1"), &AccountId(a.account_id.clone()), &ChatId("79001112233".into()), page()).await.unwrap();
         assert_eq!(with_media.iter().filter(|m| m.media.as_ref().is_some_and(|x| x.kind == "image")).count(), 1);
         assert!(matches!(p.personal_media("u1", &a.account_id, "A").await, Err(ProviderError::NotFound(_))), "text message has no attachment");
         // Pictures: only JIDs the account knows (a chat, or the id of a group sender) go to the sidecar.
-        let member = IngestMessage { id: "G1".into(), chat: "120363@g.us".into(), title: Some("Team".into()), sender: Some("Ann".into()), outgoing: false, text: "hi".into(), ts: 0, media: None, rename: false, sender_id: Some("5550001".into()) };
-        let earlier = IngestMessage { id: "G0".into(), chat: "120363@g.us".into(), title: None, sender: Some("Ann".into()), outgoing: false, text: "before".into(), ts: 0, media: None, rename: false, sender_id: None };
+        let member = IngestMessage { id: "G1".into(), chat: "120363@g.us".into(), title: Some("Team".into()), sender: Some("Ann".into()), outgoing: false, text: "hi".into(), ts: 0, media: None, rename: false, sender_id: Some("5550001".into()), unread: None };
+        let earlier = IngestMessage { id: "G0".into(), chat: "120363@g.us".into(), title: None, sender: Some("Ann".into()), outgoing: false, text: "before".into(), ts: 0, media: None, rename: false, sender_id: None, unread: None };
         p.personal_ingest(&owner, &a.account_id, earlier).await.unwrap();
         p.personal_ingest(&owner, &a.account_id, member).await.unwrap();
         let team = p.history(&Caller::new("u1"), &AccountId(a.account_id.clone()), &ChatId("120363@g.us".into()), page()).await.unwrap();
@@ -1022,14 +1055,29 @@ mod tests {
         assert!(matches!(p.personal_send_media("u1", &imp.account_id, "79001112233", vec![1], "image/png", None, None).await, Err(ProviderError::Unsupported(_))));
         assert!(matches!(p.personal_send_media("u1", &a.account_id, "79001112233", vec![], "image/png", None, None).await, Err(ProviderError::InvalidInput(_))));
         assert!(matches!(p.personal_send_media("u1", &a.account_id, "79001112233", vec![1], "image/png", None, None).await, Err(ProviderError::Other(m)) if m.contains("cannot send files")));
+        // Unread: live incoming messages count, history does not, reading or answering clears.
+        let live = |id: &str, out: bool, ts: i64| IngestMessage { id: id.into(), chat: "5550009".into(), title: None, sender: None, outgoing: out, text: "x".into(), ts, media: None, rename: false, sender_id: None, unread: None };
+        let before = p.personal_unread("u1", &a.account_id).await.unwrap().get("5550009").copied().unwrap_or(0);
+        p.personal_ingest(&owner, &a.account_id, live("U1", false, 0)).await.unwrap();
+        p.personal_ingest(&owner, &a.account_id, live("U2", false, 0)).await.unwrap();
+        p.personal_ingest(&owner, &a.account_id, live("U0", false, 5)).await.unwrap();
+        assert_eq!(p.personal_unread("u1", &a.account_id).await.unwrap()["5550009"], before + 2);
+        p.personal_mark_read("u1", &a.account_id, "5550009").await.unwrap();
+        assert!(!p.personal_unread("u1", &a.account_id).await.unwrap().contains_key("5550009"));
+        p.personal_ingest(&owner, &a.account_id, live("U3", false, 0)).await.unwrap();
+        p.personal_ingest(&owner, &a.account_id, live("U4", true, 0)).await.unwrap();
+        assert!(!p.personal_unread("u1", &a.account_id).await.unwrap().contains_key("5550009"), "answering reads the chat");
+        let mark = IngestMessage { id: "read".into(), chat: "5550009".into(), title: None, sender: None, outgoing: false, text: String::new(), ts: 0, media: None, rename: true, sender_id: None, unread: Some(1) };
+        p.personal_ingest(&owner, &a.account_id, mark).await.unwrap();
+        assert_eq!(p.personal_unread("u1", &a.account_id).await.unwrap()["5550009"], 1, "marked unread on the phone");
         // Edits: only personal numbers, only existing own text messages, and the sidecar must support it.
         assert!(matches!(p.personal_edit("u1", &imp.account_id, "79001112233", "x", "hi").await, Err(ProviderError::Unsupported(_))));
         assert!(matches!(p.personal_edit("u1", &a.account_id, "79001112233", "x", "  ").await, Err(ProviderError::InvalidInput(_))));
         assert!(matches!(p.personal_edit("u1", &a.account_id, "79001112233", "no-such-id", "hi").await, Err(ProviderError::NotFound(_))));
         // A two-person group names its only other member: stored names learn the id from the hint.
-        let bob = IngestMessage { id: "B1".into(), chat: "777@g.us".into(), title: Some("Duo".into()), sender: Some("Bob".into()), outgoing: false, text: "hey".into(), ts: 0, media: None, rename: false, sender_id: None };
+        let bob = IngestMessage { id: "B1".into(), chat: "777@g.us".into(), title: Some("Duo".into()), sender: Some("Bob".into()), outgoing: false, text: "hey".into(), ts: 0, media: None, rename: false, sender_id: None, unread: None };
         p.personal_ingest(&owner, &a.account_id, bob).await.unwrap();
-        let hint = IngestMessage { id: "hint".into(), chat: "777@g.us".into(), title: None, sender: None, outgoing: false, text: String::new(), ts: 0, media: None, rename: true, sender_id: Some("6660002".into()) };
+        let hint = IngestMessage { id: "hint".into(), chat: "777@g.us".into(), title: None, sender: None, outgoing: false, text: String::new(), ts: 0, media: None, rename: true, sender_id: Some("6660002".into()), unread: None };
         p.personal_ingest(&owner, &a.account_id, hint).await.unwrap();
         let duo = p.history(&Caller::new("u1"), &AccountId(a.account_id.clone()), &ChatId("777@g.us".into()), page()).await.unwrap();
         assert_eq!(duo[0].sender_id.as_deref(), Some("6660002"));

@@ -68,6 +68,10 @@ pub struct StoredChat {
     pub title: String,
     /// Oldest first.
     pub messages: Vec<StoredMessage>,
+    /// Incoming messages not read yet: counted from live messages, cleared when the chat is read
+    /// here or on the phone, or when we answer.
+    #[serde(default)]
+    pub unread: u32,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WaAccount {

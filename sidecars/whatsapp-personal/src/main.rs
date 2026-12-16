@@ -265,7 +265,7 @@ async fn push_group_titles(app: &Shared, owner: &str, account: &str, client: &Cl
     }
 }
 
-async fn post_ingest(app: &Shared, owner: &str, account: &str, body: &Ingest) {
+async fn post_ingest(app: &Shared, owner: &str, account: &str, body: &(impl Serialize + ?Sized)) {
     let url = format!("{}/api/v1/whatsapp/personal/ingest/{owner}/{account}", app.server);
     if let Err(e) = app.http.post(url).bearer_auth(&app.token).json(body).send().await {
         log::warn!("could not push a message to vasya-server: {}", e.without_url());
@@ -367,6 +367,7 @@ async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), S
     let (s_qr, s_ok, s_out) = (state.clone(), state.clone(), state.clone());
     let (a2, owner2, account2) = (app.clone(), owner.to_string(), account.to_string());
     let (a3, owner3, account3) = (app.clone(), owner.to_string(), account.to_string());
+    let (a5, owner5, account5) = (app.clone(), owner.to_string(), account.to_string());
     let (a4, owner4, account4) = (app.clone(), owner.to_string(), account.to_string());
     let bot = Bot::builder()
         .with_backend(store)
@@ -438,6 +439,17 @@ async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), S
                 post_ingest(&app, &owner, &account, &body).await;
                 if let Some(picked) = &picked {
                     save_media(&app, &ctx.client, &owner, &account, &body.id, picked).await;
+                }
+            }
+        })
+        .on_event_for(&[EventKind::MarkChatAsReadUpdate], move |event, _client| {
+            let (app, owner, account) = (a5.clone(), owner5.clone(), account5.clone());
+            async move {
+                if let Event::MarkChatAsReadUpdate(u) = &*event {
+                    // Read or marked unread on the phone: the counter here follows.
+                    let unread = if u.action.read.unwrap_or(true) { 0 } else { 1 };
+                    let mark = json!({ "id": "read", "chat": chat_id_of(&u.jid.to_non_ad().to_string()), "outgoing": false, "text": "", "rename": true, "unread": unread });
+                    post_ingest(&app, &owner, &account, &mark).await;
                 }
             }
         })

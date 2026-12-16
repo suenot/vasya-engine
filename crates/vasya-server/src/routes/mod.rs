@@ -310,6 +310,8 @@ pub fn api_router(ctx: Arc<ServerContext>) -> Router {
         .route("/whatsapp/accounts/{acc}/pairing", get(whatsapp::pairing))
         .route("/whatsapp/accounts/{acc}/messages/{msg}/media", get(whatsapp::media))
         .route("/whatsapp/accounts/{acc}/avatar/{jid}", get(whatsapp::avatar))
+        .route("/whatsapp/accounts/{acc}/unread", get(whatsapp::unread))
+        .route("/whatsapp/accounts/{acc}/chats/{chat}/read", post(whatsapp::mark_read))
         .route(
             "/whatsapp/accounts/{acc}/chats/{chat}/media",
             post(whatsapp::send_media).layer(DefaultBodyLimit::max(MEDIA_BODY_LIMIT)),
