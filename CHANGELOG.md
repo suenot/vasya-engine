@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-16
+
+### Changed
+- `whatsapp:new-message` is now sent for your own messages too (written on the phone or here), with an `outgoing` flag, so the chat list can move the chat up and show "You: ...".
+
+### Fixed
+- Sidecar 0.5.1: the chat with yourself is named "+number (You)" instead of a raw id; a message it cannot show is logged instead of vanishing silently.
+
 ## [0.12.0] - 2026-12-16
 
 ### Added

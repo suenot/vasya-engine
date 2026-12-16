@@ -255,6 +255,11 @@ async fn push_group_titles(app: &Shared, owner: &str, account: &str, client: &Cl
                 named += 1;
             }
             log::info!("group titles pushed: {named}; two-person groups: {pairs}, authors hinted: {hinted}");
+            // The chat with ourselves: name it like WhatsApp does instead of showing a raw id.
+            if let (Some(lid), Some(pn)) = (client.lid(), client.pn()) {
+                let body = Ingest { id: "rename".into(), chat: chat_id_of(&lid.to_non_ad().to_string()), title: Some(format!("+{} (You)", pn.user)), sender: None, outgoing: false, text: String::new(), ts: 0, media: None, rename: true, sender_id: None };
+                post_ingest(app, owner, account, &body).await;
+            }
         }
         Err(e) => log::warn!("could not list groups: {e}"),
     }
@@ -410,7 +415,10 @@ async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), S
                     None if picked.is_some() => String::new(),
                     None => match placeholder(&ctx.message) {
                         Some(p) => p,
-                        None => return,
+                        None => {
+                            log::info!("skipped a message with nothing to show: id {}, chat {}, from me: {}", info.id, info.source.chat, info.source.is_from_me);
+                            return;
+                        }
                     },
                 };
                 let media = picked.as_ref().map(|p| p.meta.clone());

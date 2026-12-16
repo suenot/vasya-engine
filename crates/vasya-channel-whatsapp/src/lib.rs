@@ -116,15 +116,14 @@ pub(crate) async fn record_incoming(
         return false;
     }
     drop(_g);
-    if !msg.outgoing {
-        if let Some(n) = notifier.read().unwrap().as_ref() {
-            n(ChannelEvent {
-                account_id: AccountId(account.to_string()),
-                chat_id: Some(ChatId(chat_id.to_string())),
-                kind: "message".into(),
-                payload: serde_json::json!({ "id": msg.id, "text": msg.text, "timestamp": msg.ts, "sender": msg.sender, "sender_id": msg.sender_id, "media": msg.media }),
-            });
-        }
+    // Our own messages are announced too (sent from the phone or from here): the chat list moves them to the top.
+    if let Some(n) = notifier.read().unwrap().as_ref() {
+        n(ChannelEvent {
+            account_id: AccountId(account.to_string()),
+            chat_id: Some(ChatId(chat_id.to_string())),
+            kind: "message".into(),
+            payload: serde_json::json!({ "id": msg.id, "text": msg.text, "timestamp": msg.ts, "sender": msg.sender, "sender_id": msg.sender_id, "media": msg.media, "outgoing": msg.outgoing }),
+        });
     }
     true
 }
@@ -990,7 +989,11 @@ mod tests {
         p.personal_ingest(&owner, &a.account_id, m("A", false)).await.unwrap();
         p.personal_ingest(&owner, &a.account_id, m("A", false)).await.unwrap(); // duplicate
         p.personal_ingest(&owner, &a.account_id, m("B", true)).await.unwrap();
-        assert_eq!(events.lock().unwrap().len(), 1, "only incoming messages notify, once");
+        let seen = events.lock().unwrap();
+        assert_eq!(seen.len(), 2, "every new message notifies once (duplicates do not)");
+        assert_eq!(seen[0].payload["outgoing"], false);
+        assert_eq!(seen[1].payload["outgoing"], true);
+        drop(seen);
         // ingest into someone else's or a non-personal account is refused
         assert!(p.personal_ingest(&owner, &imp.account_id, m("C", false)).await.is_err());
         assert!(p.personal_ingest(&owner_key("u2"), &a.account_id, m("C", false)).await.is_err());
