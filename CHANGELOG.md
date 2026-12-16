@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-16
+
+### Fixed
+- **Voice notes to WhatsApp arrive as voice notes.** Sidecar 0.6.1 reads the length and a 64-bar waveform from the Ogg Opus file and sends it push-to-talk with that length; before, the length was missing and the phone showed an empty player. A file that is not Ogg Opus goes as plain audio instead of a broken voice note.
+- **Switching accounts no longer stalls for minutes.** Repeated full Telegram dialog listings (one per switch, plus lookups of unknown chat ids) ran into FLOOD_WAIT. vasya-server 0.2.1 lists an account's dialogs once at a time (concurrent requests share one listing), replays a listing made in the last 60 s instead of fetching again, and paces the replay so the event bus drops no chats. A chat id Telegram does not know is remembered for 10 minutes instead of listing every dialog on each lookup.
+
 ## [0.13.0] - 2026-12-16
 
 ### Added

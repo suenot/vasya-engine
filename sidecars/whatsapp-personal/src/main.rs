@@ -12,6 +12,8 @@
 //!   VASYA_WA_PERSONAL_PORT   loopback port (default 8788)
 //!   VASYA_SERVER_URL         vasya-server base URL (default http://127.0.0.1:8787)
 
+mod ogg;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -591,6 +593,9 @@ async fn send_media(State(app): State<Shared>, Path((owner, account)): Path<(Str
     let name = q.get("name").cloned().filter(|n| !n.is_empty() && n.len() <= 200);
     let caption = q.get("caption").cloned().filter(|c| !c.is_empty());
     let voice = q.get("voice").is_some_and(|v| v == "1") || (mime.starts_with("audio/ogg") && name.as_deref().is_some_and(|n| n.starts_with("voice_")));
+    // WhatsApp plays a voice note only when it really is Ogg Opus; anything else goes as a plain audio file.
+    let voice_info = if voice { ogg::inspect(&body) } else { None };
+    let voice = voice_info.is_some();
     let (kind, media_type) = if mime.starts_with("image/") {
         ("image", MediaType::Image)
     } else if mime.starts_with("video/") {
@@ -631,7 +636,13 @@ async fn send_media(State(app): State<Shared>, Path((owner, account)): Path<(Str
         }
         "audio" | "voice" => {
             let mut o = AudioOptions::default().with_mimetype(mime.clone());
-            if voice { o = o.with_ptt(true); }
+            if let Some(info) = &voice_info {
+                o = o
+                    .with_mimetype("audio/ogg; codecs=opus")
+                    .with_ptt(true)
+                    .with_duration_seconds(info.seconds)
+                    .with_waveform(info.waveform.clone());
+            }
             whatsapp_rust::media::audio_message(upload, o)
         }
         _ => {

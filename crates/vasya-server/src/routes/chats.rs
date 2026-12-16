@@ -10,6 +10,7 @@
 //!   all accounts; desktop events are implicitly single-app).
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -96,14 +97,64 @@ fn dialog_to_chat(dialog: &grammers_client::types::Dialog) -> (i64, Chat) {
     )
 }
 
+/// A listing younger than this is replayed on a new load instead of asking Telegram again: switching
+/// accounts back and forth must not cost a full dialog listing each time.
+const FRESH_LISTING: Duration = Duration::from_secs(60);
+
+fn emit_chat_loaded(ctx: &ServerContext, account_id: &str, chat: &Chat) {
+    if let Ok(mut payload) = serde_json::to_value(chat) {
+        payload["accountId"] = serde_json::Value::String(account_id.to_string());
+        ctx.events.emit("chat-loaded", payload);
+    }
+}
+
+/// Replay a listing as `chat-loaded` events, pausing between small groups so event subscribers keep
+/// up (a burst larger than the bus buffer drops events; the client then fetches the whole list).
+async fn replay_chats(ctx: &ServerContext, account_id: &str, chats: &[Chat]) {
+    for (i, chat) in chats.iter().enumerate() {
+        emit_chat_loaded(ctx, account_id, chat);
+        if i % 64 == 63 {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// The cached chats of an account if they were listed no earlier than `since`.
+async fn cached_since(ctx: &ServerContext, account_id: &str, since: Instant) -> Option<Vec<Chat>> {
+    let at = *ctx.chat_cache_at.read().await.get(account_id)?;
+    if at < since {
+        return None;
+    }
+    ctx.chat_cache.read().await.get(account_id).cloned()
+}
+
 /// Iterate all dialogs, fill the wrapper's peer cache, return chats in
 /// dialog order. Optionally emits a `chat-loaded` event per chat.
+///
+/// One listing per account runs at a time; a caller that waited for a running listing takes its
+/// result instead of starting another one.
 async fn collect_chats(
     ctx: &ServerContext,
     wrapper: &TelegramClientWrapper,
     account_id: &str,
     emit_progress: bool,
 ) -> Result<Vec<Chat>, ApiError> {
+    let asked_at = Instant::now();
+    let lock = ctx
+        .chat_load_locks
+        .lock()
+        .await
+        .entry(account_id.to_string())
+        .or_default()
+        .clone();
+    let _listing = lock.lock().await;
+    if let Some(chats) = cached_since(ctx, account_id, asked_at).await {
+        if emit_progress {
+            replay_chats(ctx, account_id, &chats).await;
+        }
+        return Ok(chats);
+    }
+
     let mut dialogs = wrapper.client.iter_dialogs();
     let mut chats = Vec::new();
 
@@ -120,10 +171,7 @@ async fn collect_chats(
         }
 
         if emit_progress {
-            if let Ok(mut payload) = serde_json::to_value(&chat) {
-                payload["accountId"] = serde_json::Value::String(account_id.to_string());
-                ctx.events.emit("chat-loaded", payload);
-            }
+            emit_chat_loaded(ctx, account_id, &chat);
         }
 
         chats.push(chat);
@@ -133,6 +181,10 @@ async fn collect_chats(
         .write()
         .await
         .insert(account_id.to_string(), chats.clone());
+    ctx.chat_cache_at
+        .write()
+        .await
+        .insert(account_id.to_string(), Instant::now());
 
     Ok(chats)
 }
@@ -184,7 +236,18 @@ pub(crate) async fn start_loading_chats_op(
     let ctx = ctx.clone();
     let account_id = account_id.to_string();
     tokio::spawn(async move {
-        match collect_chats(&ctx, &wrapper, &account_id, true).await {
+        let fresh = match Instant::now().checked_sub(FRESH_LISTING) {
+            Some(since) => cached_since(&ctx, &account_id, since).await,
+            None => None,
+        };
+        let loaded = match fresh {
+            Some(chats) => {
+                replay_chats(&ctx, &account_id, &chats).await;
+                Ok(chats)
+            }
+            None => collect_chats(&ctx, &wrapper, &account_id, true).await,
+        };
+        match loaded {
             Ok(chats) => {
                 ctx.events.emit(
                     "chats-loading-complete",

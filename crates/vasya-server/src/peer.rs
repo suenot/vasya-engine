@@ -1,10 +1,32 @@
 //! Peer resolution, ported from the app's commands/peer_resolve.rs:
 //! cache first (O(1)), dialog iteration fallback with progressive caching.
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
 use grammers_session::defs::PeerRef;
 use vasya_core::telegram::client_manager::TelegramClientWrapper;
 
 use crate::error::ApiError;
+
+/// Chat ids a full dialog listing did not find, per account. Asking again within this time answers
+/// "not found" at once: each miss costs a listing of every dialog, and repeated ones trip FLOOD_WAIT.
+const MISS_TTL: Duration = Duration::from_secs(600);
+static MISSES: LazyLock<Mutex<HashMap<(String, i64), Instant>>> = LazyLock::new(Default::default);
+
+fn recent_miss(account_id: &str, chat_id: i64) -> bool {
+    let misses = MISSES.lock().unwrap_or_else(|e| e.into_inner());
+    misses
+        .get(&(account_id.to_string(), chat_id))
+        .is_some_and(|at| at.elapsed() < MISS_TTL)
+}
+
+fn remember_miss(account_id: &str, chat_id: i64) {
+    let mut misses = MISSES.lock().unwrap_or_else(|e| e.into_inner());
+    misses.retain(|_, at| at.elapsed() < MISS_TTL);
+    misses.insert((account_id.to_string(), chat_id), Instant::now());
+}
 
 pub async fn resolve_peer(
     wrapper: &TelegramClientWrapper,
@@ -15,6 +37,10 @@ pub async fn resolve_peer(
         if let Some(peer) = peers.get(&chat_id) {
             return Ok(peer.clone());
         }
+    }
+
+    if recent_miss(&wrapper.account_id, chat_id) {
+        return Err(ApiError::NotFound(format!("Chat {chat_id} not found")));
     }
 
     tracing::warn!(chat_id = chat_id, "Peer not in cache, iterating dialogs");
@@ -44,5 +70,8 @@ pub async fn resolve_peer(
         }
     }
 
+    if found.is_none() {
+        remember_miss(&wrapper.account_id, chat_id);
+    }
     found.ok_or_else(|| ApiError::NotFound(format!("Chat {chat_id} not found")))
 }

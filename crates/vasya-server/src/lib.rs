@@ -213,6 +213,8 @@ pub fn build_context(
         audit,
         idempotency: idempotency::IdempotencyStore::new(options.idempotency_ttl),
         chat_cache: tokio::sync::RwLock::new(Default::default()),
+        chat_cache_at: tokio::sync::RwLock::new(Default::default()),
+        chat_load_locks: tokio::sync::Mutex::new(Default::default()),
         pending_logins: tokio::sync::Mutex::new(Default::default()),
         pending_passwords: tokio::sync::Mutex::new(Default::default()),
         qr_locks: tokio::sync::Mutex::new(Default::default()),

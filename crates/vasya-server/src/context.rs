@@ -51,6 +51,11 @@ pub struct ServerContext {
     /// In-memory chat cache per account (server-side analogue of the app's
     /// local chat DB). Replaced wholesale by chat-loading operations.
     pub chat_cache: RwLock<HashMap<String, Vec<Chat>>>,
+    /// When each account's chat cache was last filled from Telegram.
+    pub chat_cache_at: RwLock<HashMap<String, std::time::Instant>>,
+    /// One dialog listing per account at a time. A full listing is ~17 Telegram requests for 1600
+    /// chats; several at once (or one per account switch) trip FLOOD_WAIT and stall for minutes.
+    pub chat_load_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Pending Telegram login flows (account_id -> token), same lifecycle
     /// as the Tauri AppState fields.
     pub pending_logins: Mutex<HashMap<String, grammers_client::types::LoginToken>>,
