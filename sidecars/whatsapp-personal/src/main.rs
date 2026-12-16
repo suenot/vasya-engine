@@ -26,7 +26,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use whatsapp_rust::prelude::*;
-use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType, UploadOptions};
+use whatsapp_rust::{EditOptions, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType, UploadOptions};
 use whatsapp_rust::media::{AudioOptions, DocumentOptions, ImageOptions, VideoOptions};
 use wacore::download::MediaType;
 use wacore::download::Downloadable;
@@ -506,6 +506,50 @@ async fn send(State(app): State<Shared>, Path((owner, account)): Path<(String, S
     Ok(Json(json!({ "message_id": sent.message_id.to_string() })))
 }
 
+#[derive(Deserialize)]
+struct EditBody {
+    to: String,
+    message_id: String,
+    text: String,
+}
+
+/// Replace the text of one of our own messages (WhatsApp allows it for 15 minutes after sending).
+async fn edit(State(app): State<Shared>, Path((owner, account)): Path<(String, String)>, Json(b): Json<EditBody>) -> ApiResult<Json<Value>> {
+    let key = key_of(&owner, &account)?;
+    let live = app.live.lock().await.get(&key).cloned();
+    let Some(live) = live else { return fail(StatusCode::NOT_FOUND, "session not started") };
+    if live.state.lock().unwrap().state != "connected" {
+        return fail(StatusCode::CONFLICT, "session is not connected; scan the QR code first");
+    }
+    if b.text.is_empty() || b.text.len() > 4096 || b.to.len() > 128 || b.message_id.is_empty() || b.message_id.len() > 128 {
+        return fail(StatusCode::BAD_REQUEST, "invalid message");
+    }
+    let jid: Jid = b.to.parse().or_else(|_| fail(StatusCode::BAD_REQUEST, "invalid recipient"))?;
+    let content = || {
+        let mut m = whatsapp_rust::waproto::whatsapp::Message::default();
+        m.conversation = Some(b.text.clone());
+        m
+    };
+    let _ = live.client.wait_for_session_ready(std::time::Duration::from_secs(40)).await;
+    match live.client.edit_message_raw(jid.clone(), b.message_id.clone(), content(), EditOptions::default()).await {
+        Ok(_) => {}
+        Err(e) if retryable_send_error(&e.to_string()) => {
+            log::warn!("edit in {jid} failed, retrying: {e}");
+            let _ = live.client.wait_for_session_ready(std::time::Duration::from_secs(40)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            live.client.edit_message_raw(jid.clone(), b.message_id.clone(), content(), EditOptions::default()).await.or_else(|e| {
+                log::error!("edit in {jid} failed again: {e}");
+                fail(StatusCode::BAD_GATEWAY, format!("edit failed: {e}"))
+            })?;
+        }
+        Err(e) => {
+            log::error!("edit in {jid} failed: {e}");
+            return fail(StatusCode::BAD_GATEWAY, format!("edit failed: {e}"));
+        }
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
 fn retryable_send_error(e: &str) -> bool {
     e.contains("not connected") || e.contains("server error response")
 }
@@ -761,6 +805,7 @@ async fn main() {
         .route("/sessions/{owner}/{account}/start", post(start))
         .route("/sessions/{owner}/{account}", get(state).delete(remove))
         .route("/sessions/{owner}/{account}/send", post(send))
+        .route("/sessions/{owner}/{account}/edit", post(edit))
         .route("/sessions/{owner}/{account}/media/{id}", get(media))
         .route("/sessions/{owner}/{account}/avatar/{jid}", get(avatar))
         .route("/sessions/{owner}/{account}/send-media", post(send_media).layer(DefaultBodyLimit::max(MAX_MEDIA_BYTES as usize + 1024 * 1024)))

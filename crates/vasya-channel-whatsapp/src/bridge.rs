@@ -42,6 +42,10 @@ pub trait PersonalBridge: Send + Sync {
     async fn send_media(&self, _session: &str, _to: &str, _bytes: Vec<u8>, _mime: &str, _name: Option<&str>, _caption: Option<&str>) -> Result<(String, String), String> {
         Err("this sidecar cannot send files".into())
     }
+    /// Replace the text of one of our own messages.
+    async fn edit(&self, _session: &str, _to: &str, _message_id: &str, _text: &str) -> Result<(), String> {
+        Err("this sidecar cannot edit messages".into())
+    }
 }
 
 pub struct HttpBridge {
@@ -91,6 +95,9 @@ impl PersonalBridge for HttpBridge {
             .call(reqwest::Method::POST, &format!("/sessions/{session}/send"), Some(json!({ "to": to, "text": text })))
             .await?;
         v["message_id"].as_str().map(str::to_string).ok_or_else(|| "sidecar returned no message id".into())
+    }
+    async fn edit(&self, session: &str, to: &str, message_id: &str, text: &str) -> Result<(), String> {
+        self.call(reqwest::Method::POST, &format!("/sessions/{session}/edit"), Some(json!({ "to": to, "message_id": message_id, "text": text }))).await.map(|_| ())
     }
     async fn remove(&self, session: &str) -> Result<(), String> {
         self.call(reqwest::Method::DELETE, &format!("/sessions/{session}"), None).await.map(|_| ())

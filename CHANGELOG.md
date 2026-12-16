@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-16
+
+### Added
+- **Edit your own WhatsApp messages** from a linked personal number: `PUT /api/v1/whatsapp/accounts/{acc}/chats/{chat}/messages/{msg}` with `{"text"}` (sidecar 0.5.0, `POST /sessions/{owner}/{account}/edit`). Only your own text messages, within the 15 minutes WhatsApp allows; the stored copy is updated too.
+
 ## [0.11.3] - 2026-12-16
 
 ### Fixed

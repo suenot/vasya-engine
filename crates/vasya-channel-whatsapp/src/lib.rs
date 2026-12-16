@@ -417,6 +417,55 @@ impl WhatsAppProvider {
         Ok(out)
     }
 
+    /// Replace the text of one of our own messages of a personal account (WhatsApp allows it for 15 minutes).
+    pub async fn personal_edit(&self, user: &str, account: &str, chat: &str, message_id: &str, text: &str) -> Result<Message, ProviderError> {
+        const EDIT_WINDOW_SECS: i64 = 15 * 60;
+        let text = text.trim();
+        if text.is_empty() || text.len() > 4096 {
+            return Err(invalid("a message must be 1 to 4096 characters"));
+        }
+        let owner = owner_key(user);
+        let a = self.load(&owner, account)?;
+        if !matches!(a.kind, AccountKind::Personal) {
+            return Err(ProviderError::Unsupported("messages can only be edited from a linked personal WhatsApp number".into()));
+        }
+        let old = a
+            .chats
+            .get(chat)
+            .and_then(|c| c.messages.iter().find(|m| m.id == message_id))
+            .ok_or_else(|| ProviderError::NotFound("message not found".into()))?;
+        if !old.outgoing {
+            return Err(ProviderError::Unsupported("only your own messages can be edited".into()));
+        }
+        if old.media.is_some() {
+            return Err(invalid("a sent file cannot be edited"));
+        }
+        if self.now() - old.ts > EDIT_WINDOW_SECS {
+            return Err(invalid("WhatsApp lets you edit a message only within 15 minutes of sending it"));
+        }
+        let to = bridge::jid_of(chat);
+        if to.len() > 128 || to.chars().any(char::is_control) {
+            return Err(invalid("invalid chat id"));
+        }
+        let bridge = self.bridge()?;
+        bridge
+            .edit(&Self::session(&owner, account), &to, message_id, text)
+            .await
+            .map_err(ProviderError::Other)?;
+        let text = clip(text);
+        let _g = self.write_lock.lock().await;
+        let mut acct = self.load(&owner, account)?;
+        let stored = acct
+            .chats
+            .get_mut(chat)
+            .and_then(|c| c.messages.iter_mut().find(|m| m.id == message_id))
+            .ok_or_else(|| ProviderError::NotFound("message not found".into()))?;
+        stored.text = Some(text);
+        let out = to_message(chat, stored);
+        self.store.save(&owner, account, &acct).map_err(|e| ProviderError::Other(e.to_string()))?;
+        Ok(out)
+    }
+
     /// The profile picture of a chat or of a sender in one of this account's chats.
     pub async fn personal_avatar(&self, user: &str, account: &str, jid: &str) -> Result<(Vec<u8>, String), ProviderError> {
         let owner = owner_key(user);
@@ -970,6 +1019,10 @@ mod tests {
         assert!(matches!(p.personal_send_media("u1", &imp.account_id, "79001112233", vec![1], "image/png", None, None).await, Err(ProviderError::Unsupported(_))));
         assert!(matches!(p.personal_send_media("u1", &a.account_id, "79001112233", vec![], "image/png", None, None).await, Err(ProviderError::InvalidInput(_))));
         assert!(matches!(p.personal_send_media("u1", &a.account_id, "79001112233", vec![1], "image/png", None, None).await, Err(ProviderError::Other(m)) if m.contains("cannot send files")));
+        // Edits: only personal numbers, only existing own text messages, and the sidecar must support it.
+        assert!(matches!(p.personal_edit("u1", &imp.account_id, "79001112233", "x", "hi").await, Err(ProviderError::Unsupported(_))));
+        assert!(matches!(p.personal_edit("u1", &a.account_id, "79001112233", "x", "  ").await, Err(ProviderError::InvalidInput(_))));
+        assert!(matches!(p.personal_edit("u1", &a.account_id, "79001112233", "no-such-id", "hi").await, Err(ProviderError::NotFound(_))));
         // A two-person group names its only other member: stored names learn the id from the hint.
         let bob = IngestMessage { id: "B1".into(), chat: "777@g.us".into(), title: Some("Duo".into()), sender: Some("Bob".into()), outgoing: false, text: "hey".into(), ts: 0, media: None, rename: false, sender_id: None };
         p.personal_ingest(&owner, &a.account_id, bob).await.unwrap();

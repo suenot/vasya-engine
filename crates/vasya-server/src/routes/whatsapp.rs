@@ -244,6 +244,25 @@ pub async fn send_media(
         .map_err(provider_error)
 }
 
+#[derive(serde::Deserialize)]
+pub struct EditBody {
+    text: String,
+}
+
+/// Replace the text of one of our own messages of a personal account (human session only).
+pub async fn edit_message(
+    State(ctx): State<Arc<ServerContext>>,
+    Extension(user): Extension<UserId>,
+    Path((acc, chat, message)): Path<(String, String, String)>,
+    Json(body): Json<EditBody>,
+) -> Result<Json<vasya_channel::Message>, ApiError> {
+    provider(&ctx)?
+        .personal_edit(&user.0, &acc, &chat, &message, &body.text)
+        .await
+        .map(Json)
+        .map_err(provider_error)
+}
+
 /// The profile picture of a chat or sender of a personal account (human session only).
 pub async fn avatar(
     State(ctx): State<Arc<ServerContext>>,
