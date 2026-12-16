@@ -555,9 +555,14 @@ pub async fn run_refresher(ctx: Weak<ServerContext>, mut rx: RefreshRx) {
                     tokio::spawn(async move {
                         let retry = match crate::routes::chats::refresh_chats(&ctx, &account).await {
                             Ok(_) => false,
+                            // No Telegram client: a WhatsApp or email account, or one signed out.
+                            Err(crate::error::ApiError::NotFound(e)) => {
+                                tracing::debug!(account_id = %account, error = %e, "store: no chat list to refresh");
+                                false
+                            }
                             Err(e) => {
                                 tracing::warn!(account_id = %account, error = %e, "store: chat refresh failed");
-                                !matches!(e, crate::error::ApiError::NotFound(_))
+                                true
                             }
                         };
                         let _ = done.send((account, retry));

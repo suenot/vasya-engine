@@ -248,7 +248,10 @@ pub(crate) async fn get_messages_op(
     }
 
     if let Some(store) = &ctx.store {
-        let rows: Vec<_> = messages.iter().map(crate::sync_store::message_row).collect();
+        let rows: Vec<_> = messages
+            .iter()
+            .map(crate::sync_store::message_row)
+            .collect();
         let account = account_id.to_string();
         let saved = crate::sync_store::blocking(store, move |s| {
             s.put_page(&account, chat_id, before, limit, &rows, fence)
@@ -542,6 +545,21 @@ pub struct MarkReadRequest {
     pub max_id: i32,
 }
 
+/// The channel a peer points at, for `channels.*` requests. Supergroups are
+/// channels on the wire, though grammers lists them as `Peer::Group`, so the
+/// choice goes by the input peer, not by the peer kind.
+fn input_channel(peer: &tl::enums::InputPeer) -> Option<tl::enums::InputChannel> {
+    match peer {
+        tl::enums::InputPeer::Channel(c) => {
+            Some(tl::enums::InputChannel::Channel(tl::types::InputChannel {
+                channel_id: c.channel_id,
+                access_hash: c.access_hash,
+            }))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) async fn mark_messages_read_op(
     ctx: &Arc<ServerContext>,
     user: &UserId,
@@ -552,29 +570,19 @@ pub(crate) async fn mark_messages_read_op(
     let wrapper = account_client(ctx, user, account_id).await?;
     let chat = resolve_peer(&wrapper, chat_id).await?;
 
-    match &chat {
-        grammers_client::types::Peer::Channel(channel) => {
-            // Channels and supergroups use channels.ReadHistory
-            let ch = &channel.raw;
-            let input_channel = tl::enums::InputChannel::Channel(tl::types::InputChannel {
-                channel_id: ch.id,
-                access_hash: ch.access_hash.unwrap_or(0),
-            });
-
+    let input_peer: tl::enums::InputPeer = PeerRef::from(&chat).into();
+    match input_channel(&input_peer) {
+        Some(channel) => {
             wrapper
                 .client
-                .invoke(&tl::functions::channels::ReadHistory {
-                    channel: input_channel,
-                    max_id,
-                })
+                .invoke(&tl::functions::channels::ReadHistory { channel, max_id })
                 .await
                 .map_err(|e| {
                     ApiError::telegram(format!("Failed to mark channel messages as read: {e}"))
                 })?;
         }
-        _ => {
+        None => {
             // Users and basic groups use messages.ReadHistory
-            let input_peer: tl::enums::InputPeer = PeerRef::from(&chat).into();
             wrapper
                 .client
                 .invoke(&tl::functions::messages::ReadHistory {
@@ -653,6 +661,28 @@ pub async fn search_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_history_goes_to_channels_for_every_channel_peer() {
+        // A supergroup reaches here as Peer::Group but its input peer is a channel.
+        let channel = tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+            channel_id: 42,
+            access_hash: 7,
+        });
+        match input_channel(&channel) {
+            Some(tl::enums::InputChannel::Channel(c)) => {
+                assert_eq!((c.channel_id, c.access_hash), (42, 7));
+            }
+            other => panic!("expected a channel, got {other:?}"),
+        }
+        let user = tl::enums::InputPeer::User(tl::types::InputPeerUser {
+            user_id: 1,
+            access_hash: 2,
+        });
+        let group = tl::enums::InputPeer::Chat(tl::types::InputPeerChat { chat_id: 3 });
+        assert!(input_channel(&user).is_none());
+        assert!(input_channel(&group).is_none());
+    }
 
     #[test]
     fn message_limit_is_clamped() {
@@ -757,8 +787,7 @@ pub async fn delete_messages(
     Path((account_id, chat_id)): Path<(String, i64)>,
     Json(req): Json<DeleteMessagesRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let deleted =
-        delete_messages_op(&ctx, &user.0, &account_id, chat_id, &req.message_ids).await?;
+    let deleted = delete_messages_op(&ctx, &user.0, &account_id, chat_id, &req.message_ids).await?;
     Ok(Json(serde_json::json!({ "deleted": deleted })))
 }
 
