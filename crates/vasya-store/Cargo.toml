@@ -1,0 +1,23 @@
+[package]
+name = "vasya-store"
+version = "0.1.0"
+description = "Encrypted SQLite cache with a change log (seq) for local-first sync"
+edition = "2021"
+license = "Unlicense"
+
+[dependencies]
+# Same SQLite binding grammers-session uses: a second binding (rusqlite)
+# would link a second copy of sqlite3, which Cargo rejects (links = "sqlite3").
+sqlite = "0.37"
+chacha20poly1305 = "0.10"
+rand = "0.8"
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1.0"
+tokio = { version = "1.40", features = ["sync"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1.40", features = ["sync", "macros", "rt"] }
