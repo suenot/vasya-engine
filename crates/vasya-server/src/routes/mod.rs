@@ -384,5 +384,9 @@ pub fn api_router(ctx: Arc<ServerContext>) -> Router {
 }
 
 async fn health() -> axum::Json<serde_json::Value> {
-    axum::Json(serde_json::json!({ "status": "ok" }))
+    axum::Json(serde_json::json!({
+        "status": "ok",
+        "service": "vasya-server",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
 }

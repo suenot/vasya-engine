@@ -146,7 +146,7 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .with_context(|| format!("failed to bind {bind}"))?;
-    tracing::info!(%bind, "vasya-server listening");
+    tracing::info!(%bind, version = env!("CARGO_PKG_VERSION"), "vasya-server listening");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
