@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
 exclude = ["sidecars/whatsapp-personal"]
-members = ["crates/vasya-channel", "crates/vasya-channel-email", "crates/vasya-channel-whatsapp", "crates/vasya-core", "crates/vasya-server"]
+members = ["crates/vasya-channel", "crates/vasya-channel-email", "crates/vasya-channel-whatsapp", "crates/vasya-core", "crates/vasya-server", "crates/vasya-store"]
 
 [workspace.package]
-version = "0.13.4"
+version = "0.14.0"
 edition = "2021"
 license = "Unlicense"
 

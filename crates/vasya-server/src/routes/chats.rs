@@ -29,8 +29,8 @@ use crate::error::ApiError;
 use crate::peer::resolve_peer;
 use crate::routes::account_client;
 
-/// Extract unread_count and is_muted from the raw TL Dialog enum.
-fn extract_dialog_meta(raw: &tl::enums::Dialog) -> (i32, bool) {
+/// Extract unread_count, is_muted and pinned from the raw TL Dialog enum.
+fn extract_dialog_meta(raw: &tl::enums::Dialog) -> (i32, bool, bool) {
     match raw {
         tl::enums::Dialog::Dialog(d) => {
             let muted = match &d.notify_settings {
@@ -39,13 +39,15 @@ fn extract_dialog_meta(raw: &tl::enums::Dialog) -> (i32, bool) {
                     s.mute_until.map_or(false, |t| t > 0)
                 }
             };
-            (d.unread_count, muted)
+            (d.unread_count, muted, d.pinned)
         }
-        tl::enums::Dialog::Folder(_) => (0, false),
+        tl::enums::Dialog::Folder(_) => (0, false, false),
     }
 }
 
-fn dialog_to_chat(dialog: &grammers_client::types::Dialog) -> (i64, Chat) {
+/// `pins` counts pinned dialogs seen so far: the listing returns them first,
+/// in pin order, so the running count is the pin rank.
+fn dialog_to_chat(dialog: &grammers_client::types::Dialog, pins: &mut i32) -> (i64, Chat) {
     let peer = &dialog.peer;
     let (chat_type, is_forum) = match peer {
         Peer::User(_) => ("user", false),
@@ -68,17 +70,21 @@ fn dialog_to_chat(dialog: &grammers_client::types::Dialog) -> (i64, Chat) {
 
     let chat_id = PeerRef::from(peer).id.bot_api_dialog_id();
 
-    let last_message = dialog.last_message.as_ref().map(|msg| {
-        let text = msg.text();
-        if text.chars().count() > 100 {
-            let truncated: String = text.chars().take(100).collect();
-            format!("{}...", truncated)
-        } else {
-            text.to_string()
-        }
-    });
+    let last_message = dialog
+        .last_message
+        .as_ref()
+        .map(|msg| crate::sync_store::preview_text(msg.text()));
+    let last_message_date = dialog
+        .last_message
+        .as_ref()
+        .map(|msg| msg.date().timestamp());
+    let last_message_id = dialog.last_message.as_ref().map(|msg| msg.id());
 
-    let (unread_count, is_muted) = extract_dialog_meta(&dialog.raw);
+    let (unread_count, is_muted, is_pinned) = extract_dialog_meta(&dialog.raw);
+    let pinned = is_pinned.then(|| {
+        *pins += 1;
+        *pins
+    });
 
     (
         chat_id,
@@ -93,6 +99,9 @@ fn dialog_to_chat(dialog: &grammers_client::types::Dialog) -> (i64, Chat) {
             avatar_path: None,
             is_forum,
             is_muted,
+            last_message_date,
+            pinned,
+            last_message_id,
         },
     )
 }
@@ -155,15 +164,18 @@ async fn collect_chats(
         return Ok(chats);
     }
 
+    // Live writes after this point are newer than the listing.
+    let fence = crate::sync_store::fence(ctx).await;
     let mut dialogs = wrapper.client.iter_dialogs();
     let mut chats = Vec::new();
+    let mut pins = 0;
 
     while let Some(dialog) = dialogs
         .next()
         .await
         .map_err(|e| ApiError::telegram(format!("Failed to get dialogs: {e}")))?
     {
-        let (chat_id, chat) = dialog_to_chat(&dialog);
+        let (chat_id, chat) = dialog_to_chat(&dialog, &mut pins);
 
         {
             let mut peers = wrapper.peers.write().await;
@@ -185,8 +197,47 @@ async fn collect_chats(
         .write()
         .await
         .insert(account_id.to_string(), Instant::now());
+    crate::sync_store::save_listing(ctx, account_id, &chats, fence).await;
 
     Ok(chats)
+}
+
+/// List an account's dialogs again in the background (no caller to
+/// authorize: the store refresher and the first cached read use it).
+pub(crate) async fn refresh_chats(
+    ctx: &Arc<ServerContext>,
+    account_id: &str,
+) -> Result<usize, ApiError> {
+    let wrapper = ctx
+        .manager
+        .get_client(account_id)
+        .await
+        .ok_or_else(|| ApiError::NotFound("Client not found for this account".into()))?;
+    let n = collect_chats(ctx, &wrapper, account_id, false).await?.len();
+    // The refresher tries again when the store could not keep the listing.
+    if ctx.store.is_some() && ctx.store_unsaved.lock().unwrap().contains(account_id) {
+        return Err(ApiError::internal("the chat list could not be saved"));
+    }
+    Ok(n)
+}
+
+/// Chats a reader can be served without Telegram: the persistent cache,
+/// else this process's memory cache. The first read after a start also
+/// lists the dialogs in the background, which refreshes the cache and the
+/// peer table that sending needs.
+async fn cached_chats(ctx: &Arc<ServerContext>, account_id: &str) -> Option<Vec<Chat>> {
+    if let Some(chats) = crate::sync_store::cached_chats(ctx, account_id).await {
+        if !ctx.chat_cache_at.read().await.contains_key(account_id) {
+            let (ctx, account) = (ctx.clone(), account_id.to_string());
+            tokio::spawn(async move {
+                if let Err(e) = refresh_chats(&ctx, &account).await {
+                    tracing::warn!(account_id = %account, error = %e, "background chat listing failed");
+                }
+            });
+        }
+        return Some(chats);
+    }
+    ctx.chat_cache.read().await.get(account_id).cloned()
 }
 
 #[derive(Deserialize)]
@@ -206,8 +257,8 @@ pub(crate) async fn list_chats_op(
     let wrapper = account_client(ctx, user, account_id).await?;
 
     if !live {
-        if let Some(cached) = ctx.chat_cache.read().await.get(account_id) {
-            return Ok(cached.clone());
+        if let Some(cached) = cached_chats(ctx, account_id).await {
+            return Ok(cached);
         }
     }
 
@@ -245,7 +296,13 @@ pub(crate) async fn start_loading_chats_op(
                 replay_chats(&ctx, &account_id, &chats).await;
                 Ok(chats)
             }
-            None => collect_chats(&ctx, &wrapper, &account_id, true).await,
+            None => {
+                // Show the stored list at once; the listing then streams the fresh one.
+                if let Some(stored) = crate::sync_store::cached_chats(&ctx, &account_id).await {
+                    replay_chats(&ctx, &account_id, &stored).await;
+                }
+                collect_chats(&ctx, &wrapper, &account_id, true).await
+            }
         };
         match loaded {
             Ok(chats) => {
@@ -466,7 +523,7 @@ pub(crate) async fn get_contacts_op(
 ) -> Result<Vec<Chat>, ApiError> {
     let wrapper = account_client(ctx, user, account_id).await?;
 
-    let cached = ctx.chat_cache.read().await.get(account_id).cloned();
+    let cached = cached_chats(ctx, account_id).await;
     let chats = match cached {
         Some(chats) => chats,
         None => collect_chats(ctx, &wrapper, account_id, false).await?,

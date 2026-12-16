@@ -109,8 +109,32 @@ pub(crate) async fn get_messages_op(
     topic_id: Option<i32>,
 ) -> Result<Vec<Message>, ApiError> {
     let wrapper = account_client(ctx, user, account_id).await?;
-    let chat = resolve_peer(&wrapper, chat_id).await?;
     let limit = clamp_message_limit(limit);
+    // Telegram's offset_id 0 means "newest", same as none.
+    let before = offset_id.filter(|&id| id > 0).map(i64::from);
+
+    // Whole pages the persistent cache holds are served without Telegram.
+    if topic_id.is_none() {
+        if let Some(store) = &ctx.store {
+            let account = account_id.to_string();
+            let page = crate::sync_store::blocking(store, move |s| {
+                s.cached_page(&account, chat_id, before, limit)
+            })
+            .await;
+            match page {
+                Ok(Some(rows)) => {
+                    return Ok(rows
+                        .into_iter()
+                        .filter_map(crate::sync_store::message_from_json)
+                        .collect());
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!(error = %e, "store: reading a message page failed"),
+            }
+        }
+    }
+
+    let chat = resolve_peer(&wrapper, chat_id).await?;
 
     // For forum topics, use messages.getReplies with msg_id = topic_id
     if let Some(tid) = topic_id {
@@ -204,6 +228,8 @@ pub(crate) async fn get_messages_op(
     }
 
     // Regular messages (no topic)
+    // Live writes after this point are newer than the fetched page.
+    let fence = crate::sync_store::fence(ctx).await;
     let mut messages_iter = wrapper.client.iter_messages(&chat);
     if let Some(offset) = offset_id {
         messages_iter = messages_iter.offset_id(offset);
@@ -218,6 +244,18 @@ pub(crate) async fn get_messages_op(
         messages.push(message_to_dto(&msg, chat_id));
         if messages.len() >= limit {
             break;
+        }
+    }
+
+    if let Some(store) = &ctx.store {
+        let rows: Vec<_> = messages.iter().map(crate::sync_store::message_row).collect();
+        let account = account_id.to_string();
+        let saved = crate::sync_store::blocking(store, move |s| {
+            s.put_page(&account, chat_id, before, limit, &rows, fence)
+        })
+        .await;
+        if let Err(e) = saved {
+            tracing::warn!(error = %e, "store: saving a message page failed");
         }
     }
 
@@ -290,6 +328,7 @@ pub(crate) async fn send_message_op(
     let mut dto = message_to_dto(&sent, chat_id);
     dto.text = Some(text);
     dto.is_outgoing = true;
+    crate::sync_store::record_sent(ctx, account_id, &dto).await;
     Ok(dto)
 }
 
@@ -428,6 +467,7 @@ pub async fn send_media(
 
     let mut dto = message_to_dto(&sent, chat_id);
     dto.is_outgoing = true;
+    crate::sync_store::record_sent(&ctx, &account_id, &dto).await;
     Ok(Json(dto))
 }
 
@@ -546,6 +586,7 @@ pub(crate) async fn mark_messages_read_op(
         }
     }
 
+    crate::sync_store::record_read(ctx, account_id, chat_id, max_id).await;
     Ok(())
 }
 

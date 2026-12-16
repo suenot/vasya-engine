@@ -3441,7 +3441,7 @@ dependencies = [
 
 [[package]]
 name = "vasya-channel-email"
-version = "0.13.4"
+version = "0.14.0"
 dependencies = [
  "async-imap",
  "async-trait",
@@ -3460,7 +3460,7 @@ dependencies = [
 
 [[package]]
 name = "vasya-channel-whatsapp"
-version = "0.13.4"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "hmac",
@@ -3476,7 +3476,7 @@ dependencies = [
 
 [[package]]
 name = "vasya-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3502,7 +3502,7 @@ dependencies = [
 
 [[package]]
 name = "vasya-server"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-graphql",
@@ -3534,6 +3534,23 @@ dependencies = [
  "vasya-channel-email",
  "vasya-channel-whatsapp",
  "vasya-core",
+ "vasya-store",
+]
+
+[[package]]
+name = "vasya-store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chacha20poly1305",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlite",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

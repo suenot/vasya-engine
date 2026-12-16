@@ -254,6 +254,141 @@ pub struct EventPayload {
     pub payload: async_graphql::Json<serde_json::Value>,
 }
 
+/// One change of the persistent cache. `data` is the row in its REST shape
+/// (Chat: camelCase, Message: snake_case); absent for deletions.
+#[derive(SimpleObject)]
+pub struct SyncChange {
+    pub seq: i64,
+    pub account_id: String,
+    /// "chat" or "message".
+    pub entity: String,
+    /// "upsert" or "delete".
+    pub op: String,
+    pub chat_id: i64,
+    pub message_id: Option<i64>,
+    pub data: Option<async_graphql::Json<serde_json::Value>>,
+}
+
+/// A page of changes. Keep `seq` and `epoch` and pass them back as
+/// `since`/`epoch`. `resetRequired`: the cursor is unknown here (another
+/// epoch, compacted away): drop local state, reload, continue from `seq`.
+#[derive(SimpleObject)]
+pub struct SyncPage {
+    pub changes: Vec<SyncChange>,
+    pub seq: i64,
+    pub has_more: bool,
+    pub reset_required: bool,
+    pub epoch: String,
+}
+
+impl From<vasya_store::ChangesPage> for SyncPage {
+    fn from(page: vasya_store::ChangesPage) -> Self {
+        SyncPage {
+            changes: page
+                .changes
+                .into_iter()
+                .map(|c| SyncChange {
+                    seq: c.seq,
+                    account_id: c.account_id,
+                    entity: match c.entity {
+                        vasya_store::Entity::Chat => "chat",
+                        vasya_store::Entity::Message => "message",
+                    }
+                    .to_string(),
+                    op: match c.op {
+                        vasya_store::Op::Upsert => "upsert",
+                        vasya_store::Op::Delete => "delete",
+                    }
+                    .to_string(),
+                    chat_id: c.chat_id,
+                    message_id: c.message_id,
+                    data: c.data.map(async_graphql::Json),
+                })
+                .collect(),
+            seq: page.seq,
+            has_more: page.has_more,
+            reset_required: page.reset_required,
+            epoch: page.epoch,
+        }
+    }
+}
+
+/// Accounts a sync call may read: the requested ones (each owned by the
+/// caller and allowed for an agent key) or, by default, every owned account
+/// the key allows. Every scope in `scopes` is required.
+/// The accounts a sync reader may see (all its own by default) and the
+/// reader. Sync serves Telegram data, so a disabled Telegram refuses it.
+fn sync_accounts(
+    ctx: &Context<'_>,
+    requested: Option<Vec<String>>,
+    scopes: &[&str],
+) -> Result<(String, Vec<String>)> {
+    let sctx = server_ctx(ctx);
+    crate::providers::ensure_enabled(sctx, "telegram")?;
+    let mut user = None;
+    for scope in scopes {
+        user = Some(authorize(ctx, scope, None)?);
+    }
+    let user = match user {
+        Some(user) => user,
+        None => auth_user(ctx)?,
+    };
+    // A WebSocket keeps the key it connected with: check it is still valid.
+    if let Some(agent) = ctx.data_opt::<AgentIdentity>() {
+        if !sctx.agent_keys.is_active(&agent.key_id) {
+            return Err(ApiError::Unauthorized.into());
+        }
+    }
+    let accounts = match requested {
+        Some(list) => list,
+        None => {
+            let agent = ctx.data_opt::<AgentIdentity>();
+            sctx.accounts
+                .list_for(&user.0)
+                .into_iter()
+                .filter(|a| agent.is_none_or(|k| k.allows_account(a)))
+                .collect()
+        }
+    };
+    for account in &accounts {
+        for scope in scopes {
+            authorize(ctx, scope, Some(account))?;
+        }
+        if !sctx.accounts.is_owner(&user.0, account) {
+            return Err(ApiError::Forbidden("This account belongs to another user".into()).into());
+        }
+    }
+    Ok((user.0.clone(), accounts))
+}
+
+/// Re-checked by a change stream while it runs: Telegram still enabled,
+/// every account still the reader's and the agent key (if any) not revoked
+/// or expired.
+fn sync_alive(
+    sctx: &Arc<ServerContext>,
+    user: String,
+    accounts: Vec<String>,
+    agent_key: Option<String>,
+) -> crate::sync_store::Alive {
+    let weak = Arc::downgrade(sctx);
+    Arc::new(move || {
+        weak.upgrade().is_some_and(|c| {
+            c.providers.ensure_enabled("telegram").is_ok()
+                && accounts.iter().all(|a| c.accounts.is_owner(&user, a))
+                && agent_key
+                    .as_deref()
+                    .is_none_or(|k| c.agent_keys.is_active(k))
+        })
+    })
+}
+
+fn sync_store_of(ctx: &Context<'_>) -> Result<Arc<vasya_store::Store>> {
+    server_ctx(ctx).store.clone().ok_or_else(|| {
+        Error::new("sync is unavailable: the chat cache could not be opened")
+            .extend_with(|_, ext| ext.set("code", "SYNC_UNAVAILABLE"))
+    })
+}
+
 // --- Query ----------------------------------------------------------------------
 
 pub struct QueryRoot;
@@ -273,6 +408,28 @@ impl QueryRoot {
         Ok(routes::telegram_creds::resolve_credentials(sctx, &user.0)
             .await?
             .is_some())
+    }
+
+    /// Cached chat and message changes after `since` (0 = everything held),
+    /// oldest first, at most `limit` (default 500, max 2000) per page.
+    async fn sync(
+        &self,
+        ctx: &Context<'_>,
+        account_ids: Option<Vec<String>>,
+        #[graphql(default = 0)] since: i64,
+        epoch: Option<String>,
+        limit: Option<i32>,
+    ) -> Result<SyncPage> {
+        let (_, accounts) = sync_accounts(ctx, account_ids, &["chats:read", "messages:read"])?;
+        let store = sync_store_of(ctx)?;
+        let limit = limit
+            .unwrap_or(crate::sync_store::SYNC_PAGE as i32)
+            .clamp(1, 2000) as usize;
+        let page = crate::sync_store::blocking(&store, move |s| {
+            s.changes_since(&accounts, since, epoch.as_deref(), limit)
+        })
+        .await?;
+        Ok(page.into())
     }
 
     /// Chats; `live: true` forces a fresh dialog iteration (default cache).
@@ -522,10 +679,16 @@ impl MutationRoot {
             server_ctx(ctx),
             authorize(ctx, "messages:send", Some(&account_id))?,
         );
-        Ok(
-            routes::messages::send_message_op(sctx, user, &account_id, chat_id, text, topic_id, None)
-                .await?,
+        Ok(routes::messages::send_message_op(
+            sctx,
+            user,
+            &account_id,
+            chat_id,
+            text,
+            topic_id,
+            None,
         )
+        .await?)
     }
 
     async fn forward_messages(
@@ -875,6 +1038,32 @@ fn name_in(names: &'static [&'static str]) -> impl Fn(&str) -> bool + Send + 'st
 
 #[Subscription]
 impl SubscriptionRoot {
+    /// The cache's change feed: pages after `since` (the backlog first),
+    /// then a page per commit. Same paging and reset rules as `sync`.
+    async fn changes(
+        &self,
+        ctx: &Context<'_>,
+        account_ids: Option<Vec<String>>,
+        #[graphql(default = 0)] since: i64,
+        epoch: Option<String>,
+    ) -> Result<impl Stream<Item = SyncPage>> {
+        let (user, accounts) = sync_accounts(
+            ctx,
+            account_ids,
+            &["events:read", "chats:read", "messages:read"],
+        )?;
+        let store = sync_store_of(ctx)?;
+        let agent_key = ctx.data_opt::<AgentIdentity>().map(|a| a.key_id.clone());
+        let alive = sync_alive(server_ctx(ctx), user, accounts.clone(), agent_key);
+        // A page already queued when access ends is not delivered either.
+        let still = alive.clone();
+        Ok(
+            crate::sync_store::change_stream(store, accounts, since, epoch, alive)
+                .take_while(move |_| still())
+                .map(SyncPage::from),
+        )
+    }
+
     /// `telegram:new-message` events for one account, optionally one chat.
     async fn message_received(
         &self,
@@ -1380,5 +1569,118 @@ mod tests {
             let method: Method = method.parse().unwrap();
             assert_eq!(required_scope(&method, segments), Some(*scope), "{label}");
         }
+    }
+
+    #[tokio::test]
+    async fn sync_query_pages_cached_changes() {
+        let (_dir, ctx, schema) = test_schema();
+        ctx.accounts.ensure_access("local", "acc-1").unwrap();
+        let store = ctx.store.clone().expect("store opens with a file key");
+        let rows: Vec<_> = (1..=3)
+            .map(|i| vasya_store::ChatRow {
+                chat_id: i,
+                pinned: 0,
+                sort: i,
+                data: serde_json::json!({"id": i, "title": format!("c{i}")}),
+            })
+            .collect();
+        store.replace_chats("acc-1", &rows, i64::MAX).unwrap();
+
+        let request = async_graphql::Request::new(
+            r#"{ sync(since: 0, limit: 2) { seq hasMore resetRequired epoch changes { seq accountId entity op chatId data } } }"#,
+        )
+        .data(UserId("local".into()));
+        let response = schema.execute(request).await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        let data = response.data.into_json().unwrap();
+        let page = &data["sync"];
+        assert_eq!(page["hasMore"], true);
+        assert_eq!(page["changes"].as_array().unwrap().len(), 2);
+        assert_eq!(page["changes"][0]["entity"], "chat");
+        assert_eq!(page["changes"][0]["op"], "upsert");
+        assert_eq!(page["changes"][0]["data"]["title"], "c1");
+
+        let next = format!(
+            r#"{{ sync(since: {}, epoch: "{}") {{ hasMore changes {{ chatId }} }} }}"#,
+            page["seq"],
+            page["epoch"].as_str().unwrap()
+        );
+        let response = schema
+            .execute(async_graphql::Request::new(next).data(UserId("local".into())))
+            .await;
+        let data = response.data.into_json().unwrap();
+        assert_eq!(data["sync"]["hasMore"], false);
+        assert_eq!(data["sync"]["changes"][0]["chatId"], 3);
+
+        // A cursor from another epoch must reset.
+        let response = schema
+            .execute(
+                async_graphql::Request::new(r#"{ sync(since: 1, epoch: "x") { resetRequired } }"#)
+                    .data(UserId("local".into())),
+            )
+            .await;
+        assert_eq!(
+            response.data.into_json().unwrap()["sync"]["resetRequired"],
+            true
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_rejects_foreign_accounts_and_missing_scopes() {
+        let (_dir, ctx, schema) = test_schema();
+        ctx.accounts.ensure_access("someone-else", "acc-1").unwrap();
+        let response = schema
+            .execute(
+                async_graphql::Request::new(r#"{ sync(accountIds: ["acc-1"]) { seq } }"#)
+                    .data(UserId("local".into())),
+            )
+            .await;
+        assert!(response.errors[0]
+            .message
+            .contains("belongs to another user"));
+
+        let response = schema
+            .execute(
+                async_graphql::Request::new(r#"{ sync { seq } }"#)
+                    .data(UserId("local".into()))
+                    .data(agent(&["chats:read"], None)),
+            )
+            .await;
+        assert!(response.errors[0].message.contains("messages:read"));
+    }
+
+    #[tokio::test]
+    async fn changes_subscription_streams_store_commits() {
+        let (_dir, ctx, schema) = test_schema();
+        ctx.accounts.ensure_access("local", "acc-1").unwrap();
+        let store = ctx.store.clone().unwrap();
+        let row = |id: i64| vasya_store::ChatRow {
+            chat_id: id,
+            pinned: 0,
+            sort: id,
+            data: serde_json::json!({"id": id}),
+        };
+        store.upsert_chats("acc-1", &[row(1)]).unwrap();
+
+        let request = async_graphql::Request::new(
+            r#"subscription { changes(since: 0) { seq resetRequired changes { chatId op } } }"#,
+        )
+        .data(UserId("local".into()));
+        let mut stream = schema.execute_stream(request);
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("backlog timed out")
+            .expect("stream ended");
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        let first = first.data.into_json().unwrap();
+        assert_eq!(first["changes"]["changes"][0]["chatId"], 1);
+
+        store.upsert_chats("acc-1", &[row(2)]).unwrap();
+        let live = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("live page timed out")
+            .expect("stream ended");
+        let live = live.data.into_json().unwrap();
+        assert_eq!(live["changes"]["changes"][0]["chatId"], 2);
     }
 }

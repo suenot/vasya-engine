@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::{Mutex, RwLock};
-use vasya_core::events::BroadcastEventSink;
+use vasya_core::events::{BroadcastEventSink, EventSink};
 use vasya_core::telegram::call_state::ActiveCalls;
 use vasya_core::telegram::group_call_state::ActiveGroupCalls;
 use vasya_core::telegram::updates::UpdatesContext;
@@ -72,6 +72,16 @@ pub struct ServerContext {
     pub data_dir: PathBuf,
     /// Serve the GraphQL playground page (dev only).
     pub graphql_playground: bool,
+    /// Persistent chat/message cache with the change log behind GraphQL
+    /// `sync`/`changes`. `None` when the master key is unavailable.
+    pub store: Option<Arc<vasya_store::Store>>,
+    /// Accounts whose last listing could not be stored: their readers get
+    /// the memory copy until a listing is saved.
+    pub store_unsaved: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// "Message in an unknown chat" hints for the store refresher.
+    pub store_refresh: Option<crate::sync_store::RefreshTx>,
+    /// What update pumps emit into: the bus, wrapped by the store writer.
+    pub updates_sink: Arc<dyn EventSink>,
 }
 
 impl ServerContext {
@@ -80,10 +90,24 @@ impl ServerContext {
         self.admins.is_admin(user_id)
     }
 
+    /// Wrap a sink so live Telegram updates also land in the store (the
+    /// desktop app wraps its own AppHandle sink with this). Without a store
+    /// the sink is returned as is.
+    pub fn persisting_sink(&self, inner: Arc<dyn EventSink>) -> Arc<dyn EventSink> {
+        match &self.store {
+            Some(store) => crate::sync_store::persisting_sink(
+                inner,
+                store.clone(),
+                self.store_refresh.clone(),
+            ),
+            None => inner,
+        }
+    }
+
     /// The updates context wiring an account's update pump to the bus.
     pub fn updates_context(&self) -> UpdatesContext {
         UpdatesContext {
-            sink: self.events.clone(),
+            sink: self.updates_sink.clone(),
             active_calls: self.active_calls.clone(),
             active_group_calls: self.active_group_calls.clone(),
         }
