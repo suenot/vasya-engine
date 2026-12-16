@@ -160,6 +160,14 @@ pub fn build_context(
             None
         }
     };
+    // Cached data belongs to the account instance that wrote it: data of
+    // ids nobody owns (a logout whose purge failed) goes now, and a claim
+    // of a free id first clears whatever is still stored under it.
+    if let Some(store) = &store {
+        sync_store::purge_orphans(store, |account| accounts.is_claimed(account));
+        let store = store.clone();
+        accounts.on_claim(move |account| store.purge_account(account));
+    }
     let (store_refresh, refresh_rx) = match &store {
         Some(_) => {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -253,6 +261,7 @@ pub fn build_context(
         graphql_playground: options.graphql_playground,
         store,
         store_refresh,
+        store_unsaved: Default::default(),
         updates_sink,
     });
     // The refresher needs a runtime; outside one (a sync caller) new chats

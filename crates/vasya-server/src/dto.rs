@@ -30,6 +30,9 @@ pub struct Chat {
     /// 1-based position among pinned dialogs; absent when not pinned (additive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned: Option<i32>,
+    /// Id of the last message; orders live updates against the listing (additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message_id: Option<i32>,
 }
 
 // --- Messages (snake_case, mirrors commands/messages.rs) ----------------------

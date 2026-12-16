@@ -336,10 +336,23 @@ A page is `{ changes { seq accountId entity op chatId messageId data } seq hasMo
 the row in its REST shape (Chat in camelCase, Message in snake_case) and is
 null for a delete. Keep `seq` and `epoch` and send them back. When
 `resetRequired` is true (the database was recreated, or the cursor is older
-than the kept history), drop the local copy, read the chats again and go on
-from the page's `seq`. Without `accountIds` it covers every account of the
-caller that the key allows. Scopes: `chats:read` and `messages:read`; the
-subscription also needs `events:read`.
+than the kept history, or it was issued for another set of accounts), drop
+the local copy, read the chats again and go on from the page's `seq`. The
+epoch is opaque: compare it only for equality. Without `accountIds` it
+covers every account of the caller that the key allows. Scopes: `chats:read`
+and `messages:read`; the subscription also needs `events:read`. Both refuse
+while the Telegram provider is disabled, and a subscription ends when it is
+disabled or the caller loses one of its accounts.
+
+Applying a page:
+
+- a `chat` delete also drops every local message of that chat (a chat that
+  was removed or listed again starts its history over);
+- a `message` delete with `chatId` 0 comes from a private chat or basic
+  group whose chat Telegram did not say: drop that message id from every
+  non-channel chat of the account;
+- rows are newest-wins by `seq`; a page never repeats an older state of a
+  row after a newer one.
 
 Live Telegram updates (new, edited, deleted messages, read marks from other
 devices) are written to the store before they reach the event bus, so the

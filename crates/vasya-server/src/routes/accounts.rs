@@ -69,6 +69,7 @@ pub(crate) async fn logout_op(
     ctx.accounts.release(account_id)?;
     ctx.chat_cache.write().await.remove(account_id);
     ctx.chat_cache_at.write().await.remove(account_id);
+    ctx.store_unsaved.lock().unwrap().remove(account_id);
     if let Some(store) = &ctx.store {
         let account = account_id.to_string();
         if let Err(e) = crate::sync_store::blocking(store, move |s| s.purge_account(&account)).await {

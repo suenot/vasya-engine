@@ -228,6 +228,8 @@ pub(crate) async fn get_messages_op(
     }
 
     // Regular messages (no topic)
+    // Live writes after this point are newer than the fetched page.
+    let fence = crate::sync_store::fence(ctx).await;
     let mut messages_iter = wrapper.client.iter_messages(&chat);
     if let Some(offset) = offset_id {
         messages_iter = messages_iter.offset_id(offset);
@@ -249,7 +251,7 @@ pub(crate) async fn get_messages_op(
         let rows: Vec<_> = messages.iter().map(crate::sync_store::message_row).collect();
         let account = account_id.to_string();
         let saved = crate::sync_store::blocking(store, move |s| {
-            s.put_page(&account, chat_id, before, limit, &rows)
+            s.put_page(&account, chat_id, before, limit, &rows, fence)
         })
         .await;
         if let Err(e) = saved {
@@ -584,7 +586,7 @@ pub(crate) async fn mark_messages_read_op(
         }
     }
 
-    crate::sync_store::record_read(ctx, account_id, chat_id).await;
+    crate::sync_store::record_read(ctx, account_id, chat_id, max_id).await;
     Ok(())
 }
 

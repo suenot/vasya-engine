@@ -7,11 +7,16 @@
 ### Added
 - **Chats and messages survive a restart.** vasya-server 0.3.0 keeps Telegram chats and the recently read message pages in `data_dir/store.db` (new crate `vasya-store`, SQLite). After a restart the chat list comes from it at once instead of a full dialog listing (4.2 s for 1611 chats on the reference machine), and an opened chat is read from it instead of from Telegram; the listing still runs in the background and corrects the cache. Live updates (new, edited and deleted messages, read marks from other devices) are written there as they arrive.
 - **Delta sync over GraphQL.** `query sync(since, epoch)` returns what changed after a cursor and `subscription changes(since, epoch)` streams it, chat and message rows in their REST shape. A client keeps one number and never reloads a full list after a reconnect; `resetRequired` tells it when its cursor is no longer valid. Scopes `chats:read` + `messages:read` (+ `events:read` for the subscription). See the vasya-server README.
-- Chat rows carry `lastMessageDate` (unix seconds) and `pinned` (1-based pin order), so a client can sort the list itself.
+- Chat rows carry `lastMessageDate` (unix seconds), `lastMessageId` and `pinned` (1-based pin order), so a client can sort the list itself.
+- The cache stays right under concurrent writes: a dialog listing or message page fetched from Telegram never undoes a live update that landed while it was in flight, a deleted message is remembered even when its page was never cached, the newest page also removes rows above it, a reply to an older message no longer moves the chat preview, an edit or a deletion of the last message updates the preview, and a partial read no longer zeroes the unread counter.
+- Live events are published after they are stored, so a client that reacts to an event by calling `sync` already sees it.
+- A sync cursor is tied to the account set it was issued for; a cursor reused with other accounts gets `resetRequired`. A cleared or re-listed chat tells old cursors to drop its messages.
 - New event `telegram:read-inbox` (`accountId`, `chatId`, `maxId`, `stillUnreadCount`) when a chat is read on another device. Link previews in message events carry `webpage_url`, `webpage_site_name`, `webpage_title`, `webpage_description`.
 
 ### Security
-- Message texts are now stored on the server's disk. Rows are encrypted with ChaCha20-Poly1305 under a key derived from the session master key; ids, dates and the change order are stored in clear. Logout deletes the account's rows.
+- Message texts are now stored on the server's disk. Rows are encrypted with ChaCha20-Poly1305 under a key derived from the session master key; ids, dates and the change order are stored in clear.
+- Logout deletes the account's rows in one transaction, and a listing or page fetched before the logout cannot write them back. Rows of an account nobody owns are deleted at start-up, and an account id freed by logout is cleared again before anyone claims it, so a new holder of the id never sees the previous one's cache.
+- `sync` and `changes` respect the Telegram provider switch, and a running `changes` subscription ends (queued pages included) once Telegram is disabled or the reader no longer owns one of its accounts.
 
 ## [0.13.4] - 2026-12-17
 ### Fixed

@@ -316,12 +316,15 @@ impl From<vasya_store::ChangesPage> for SyncPage {
 /// Accounts a sync call may read: the requested ones (each owned by the
 /// caller and allowed for an agent key) or, by default, every owned account
 /// the key allows. Every scope in `scopes` is required.
+/// The accounts a sync reader may see (all its own by default) and the
+/// reader. Sync serves Telegram data, so a disabled Telegram refuses it.
 fn sync_accounts(
     ctx: &Context<'_>,
     requested: Option<Vec<String>>,
     scopes: &[&str],
-) -> Result<Vec<String>> {
+) -> Result<(String, Vec<String>)> {
     let sctx = server_ctx(ctx);
+    crate::providers::ensure_enabled(sctx, "telegram")?;
     let mut user = None;
     for scope in scopes {
         user = Some(authorize(ctx, scope, None)?);
@@ -349,7 +352,19 @@ fn sync_accounts(
             return Err(ApiError::Forbidden("This account belongs to another user".into()).into());
         }
     }
-    Ok(accounts)
+    Ok((user.0.clone(), accounts))
+}
+
+/// Re-checked by a change stream while it runs: Telegram still enabled and
+/// every account still the reader's.
+fn sync_alive(sctx: &Arc<ServerContext>, user: String, accounts: Vec<String>) -> crate::sync_store::Alive {
+    let weak = Arc::downgrade(sctx);
+    Arc::new(move || {
+        weak.upgrade().is_some_and(|c| {
+            c.providers.ensure_enabled("telegram").is_ok()
+                && accounts.iter().all(|a| c.accounts.is_owner(&user, a))
+        })
+    })
 }
 
 fn sync_store_of(ctx: &Context<'_>) -> Result<Arc<vasya_store::Store>> {
@@ -390,7 +405,7 @@ impl QueryRoot {
         epoch: Option<String>,
         limit: Option<i32>,
     ) -> Result<SyncPage> {
-        let accounts = sync_accounts(ctx, account_ids, &["chats:read", "messages:read"])?;
+        let (_, accounts) = sync_accounts(ctx, account_ids, &["chats:read", "messages:read"])?;
         let store = sync_store_of(ctx)?;
         let limit = limit.unwrap_or(crate::sync_store::SYNC_PAGE as i32).clamp(1, 2000) as usize;
         let page = crate::sync_store::blocking(&store, move |s| {
@@ -1009,13 +1024,18 @@ impl SubscriptionRoot {
         #[graphql(default = 0)] since: i64,
         epoch: Option<String>,
     ) -> Result<impl Stream<Item = SyncPage>> {
-        let accounts = sync_accounts(
+        let (user, accounts) = sync_accounts(
             ctx,
             account_ids,
             &["events:read", "chats:read", "messages:read"],
         )?;
         let store = sync_store_of(ctx)?;
-        Ok(crate::sync_store::change_stream(store, accounts, since, epoch).map(SyncPage::from))
+        let alive = sync_alive(server_ctx(ctx), user, accounts.clone());
+        // A page already queued when access ends is not delivered either.
+        let still = alive.clone();
+        Ok(crate::sync_store::change_stream(store, accounts, since, epoch, alive)
+            .take_while(move |_| still())
+            .map(SyncPage::from))
     }
 
     /// `telegram:new-message` events for one account, optionally one chat.
@@ -1538,7 +1558,7 @@ mod tests {
                 data: serde_json::json!({"id": i, "title": format!("c{i}")}),
             })
             .collect();
-        store.replace_chats("acc-1", &rows).unwrap();
+        store.replace_chats("acc-1", &rows, i64::MAX).unwrap();
 
         let request = async_graphql::Request::new(
             r#"{ sync(since: 0, limit: 2) { seq hasMore resetRequired epoch changes { seq accountId entity op chatId data } } }"#,

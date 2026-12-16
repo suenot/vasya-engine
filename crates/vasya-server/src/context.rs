@@ -75,6 +75,9 @@ pub struct ServerContext {
     /// Persistent chat/message cache with the change log behind GraphQL
     /// `sync`/`changes`. `None` when the master key is unavailable.
     pub store: Option<Arc<vasya_store::Store>>,
+    /// Accounts whose last listing could not be stored: their readers get
+    /// the memory copy until a listing is saved.
+    pub store_unsaved: std::sync::Mutex<std::collections::HashSet<String>>,
     /// "Message in an unknown chat" hints for the store refresher.
     pub store_refresh: Option<crate::sync_store::RefreshTx>,
     /// What update pumps emit into: the bus, wrapped by the store writer.

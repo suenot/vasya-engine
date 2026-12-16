@@ -78,6 +78,7 @@ fn dialog_to_chat(dialog: &grammers_client::types::Dialog, pins: &mut i32) -> (i
         .last_message
         .as_ref()
         .map(|msg| msg.date().timestamp());
+    let last_message_id = dialog.last_message.as_ref().map(|msg| msg.id());
 
     let (unread_count, is_muted, is_pinned) = extract_dialog_meta(&dialog.raw);
     let pinned = is_pinned.then(|| {
@@ -100,6 +101,7 @@ fn dialog_to_chat(dialog: &grammers_client::types::Dialog, pins: &mut i32) -> (i
             is_muted,
             last_message_date,
             pinned,
+            last_message_id,
         },
     )
 }
@@ -162,6 +164,8 @@ async fn collect_chats(
         return Ok(chats);
     }
 
+    // Live writes after this point are newer than the listing.
+    let fence = crate::sync_store::fence(ctx).await;
     let mut dialogs = wrapper.client.iter_dialogs();
     let mut chats = Vec::new();
     let mut pins = 0;
@@ -193,7 +197,7 @@ async fn collect_chats(
         .write()
         .await
         .insert(account_id.to_string(), Instant::now());
-    crate::sync_store::save_listing(ctx, account_id, &chats).await;
+    crate::sync_store::save_listing(ctx, account_id, &chats, fence).await;
 
     Ok(chats)
 }

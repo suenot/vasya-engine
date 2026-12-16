@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 
@@ -31,7 +31,12 @@ pub struct AccountStore {
     path: PathBuf,
     owners: Mutex<HashMap<String, String>>, // account_id -> user_id
     pending: Mutex<HashMap<String, String>>, // transient QR login reservations
+    /// Runs before an unowned account id gets an owner: data cached for an
+    /// earlier holder of the id must not reach the new one.
+    on_claim: OnceLock<ClaimHook>,
 }
+
+type ClaimHook = Box<dyn Fn(&str) -> Result<()> + Send + Sync>;
 
 impl AccountStore {
     /// Loads the store from `path`, starting empty when the file is absent.
@@ -45,6 +50,7 @@ impl AccountStore {
             path,
             owners: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
+            on_claim: OnceLock::new(),
         };
         // Older builds claimed placeholder ids such as "None"; drop them.
         let before = owners.len();
@@ -70,6 +76,19 @@ impl AccountStore {
         Ok(())
     }
 
+    /// Set the hook that clears an account id's leftovers before a claim.
+    /// A failing hook refuses the claim.
+    pub fn on_claim(&self, hook: impl Fn(&str) -> Result<()> + Send + Sync + 'static) {
+        let _ = self.on_claim.set(Box::new(hook));
+    }
+
+    fn before_claim(&self, account_id: &str) -> Result<(), ApiError> {
+        match self.on_claim.get() {
+            Some(hook) => hook(account_id).map_err(ApiError::internal),
+            None => Ok(()),
+        }
+    }
+
     /// Claim-on-first-touch ownership check.
     pub fn ensure_access(&self, user_id: &str, account_id: &str) -> Result<(), ApiError> {
         let pending = self.pending.lock().unwrap();
@@ -86,6 +105,7 @@ impl AccountStore {
                 "'{account_id}' is not an account id"
             ))),
             None => {
+                self.before_claim(account_id)?;
                 owners.insert(account_id.to_string(), user_id.to_string());
                 self.persist(&owners).map_err(ApiError::internal)?;
                 Ok(())
@@ -123,6 +143,7 @@ impl AccountStore {
         if pending.get(account_id).map(String::as_str) != Some(user_id) {
             return Err(ApiError::NotFound("QR login session not found".into()));
         }
+        self.before_claim(account_id)?;
         owners.insert(account_id.to_string(), user_id.to_string());
         if let Err(error) = self.persist(&owners) {
             owners.remove(account_id);
@@ -134,6 +155,11 @@ impl AccountStore {
 
     pub fn release_pending(&self, account_id: &str) {
         self.pending.lock().unwrap().remove(account_id);
+    }
+
+    /// Whether any user owns the account.
+    pub fn is_claimed(&self, account_id: &str) -> bool {
+        self.owners.lock().unwrap().contains_key(account_id)
     }
 
     /// Non-claiming read-only ownership check (event filtering).
@@ -187,6 +213,33 @@ mod tests {
         ));
         assert_eq!(store.list_for("alice"), vec!["acc-1"]);
         assert!(store.list_for("bob").is_empty());
+    }
+
+    #[test]
+    fn a_claim_first_clears_the_id_and_fails_closed() {
+        let (_dir, store) = temp_store();
+        let cleared = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = cleared.clone();
+        store.on_claim(move |account| {
+            if account == "broken" {
+                anyhow::bail!("disk full");
+            }
+            log.lock().unwrap().push(account.to_string());
+            Ok(())
+        });
+        store.ensure_access("alice", "acc-1").unwrap();
+        // The owner's later reads do not clear anything.
+        store.ensure_access("alice", "acc-1").unwrap();
+        assert_eq!(*cleared.lock().unwrap(), vec!["acc-1"]);
+
+        // Released and claimed by someone else: cleared again first.
+        store.release("acc-1").unwrap();
+        store.ensure_access("bob", "acc-1").unwrap();
+        assert_eq!(cleared.lock().unwrap().len(), 2);
+
+        // A failed clear refuses the claim.
+        assert!(store.ensure_access("alice", "broken").is_err());
+        assert!(!store.is_claimed("broken"));
     }
 
     #[test]
