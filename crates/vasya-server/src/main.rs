@@ -135,12 +135,7 @@ async fn main() -> Result<()> {
         let origin = origin
             .parse::<axum::http::HeaderValue>()
             .context("VASYA_CORS_ORIGIN is not a valid origin")?;
-        app = app.layer(
-            tower_http::cors::CorsLayer::new()
-                .allow_origin(origin)
-                .allow_methods(tower_http::cors::Any)
-                .allow_headers(tower_http::cors::Any),
-        );
+        app = app.layer(vasya_server::cors_layer(origin));
     }
 
     let listener = tokio::net::TcpListener::bind(&bind)

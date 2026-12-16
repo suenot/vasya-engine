@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.13.4] - 2026-12-17
+### Fixed
+- **No CORS warnings in Firefox.** With `VASYA_CORS_ORIGIN` set, vasya-server 0.2.4 answers a preflight with the request headers it was asked about instead of `Access-Control-Allow-Headers: *`. Browsers do not let `*` cover `Authorization`, so Firefox warned on every API call of the web client and said it would block them soon. A test checks the preflight.
+
 ## [0.13.3] - 2026-12-16
 
 ### Added
