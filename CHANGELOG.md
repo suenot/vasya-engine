@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.14.4] - 2026-12-17
+
+### Fixed
+- **The server no longer aborts when the Telegram connection drops.** grammers-mtsender 0.8.1 converts a read error into an `InvocationError` through two `From` impls that call each other, so the first network timeout with a request in flight overflowed the stack and killed the process (`fatal runtime error: stack overflow, aborting`, seen twice on 2026-12-16/17 right after `IO failed: Operation timed out (os error 60)`). The engine now ships a fixed copy in `vendor/grammers-mtsender` that maps each error variant directly, with a regression test. Apps that embed the engine must add `grammers-mtsender` to their `[patch.crates-io]` next to `grammers-session` (see the README). vasya-server 0.3.4.
+
 ## [0.14.3] - 2026-12-17
 
 ### Fixed

@@ -15,11 +15,17 @@ dependency pinned to a tag. Fix a bug here once and every client gets it.
 
 ```toml
 [dependencies]
-vasya-core = { git = "https://github.com/suenot/vasya-engine", tag = "v0.1.0" }
+vasya-core = { git = "https://github.com/suenot/vasya-engine", tag = "v0.14.4" }
 
 [patch.crates-io]
-grammers-session = { git = "https://github.com/suenot/vasya-engine", tag = "v0.1.0" }
+grammers-session = { git = "https://github.com/suenot/vasya-engine", tag = "v0.14.4" }
+grammers-mtsender = { git = "https://github.com/suenot/vasya-engine", tag = "v0.14.4" }
 ```
+
+Both patches are required: the engine ships fixed copies of these two grammers
+crates in `vendor/`, and Cargo applies `[patch]` only from the top-level
+manifest. Without the `grammers-mtsender` patch a dropped connection with a
+request in flight overflows the stack and aborts the process.
 
 ## Check
 

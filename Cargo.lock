@@ -1099,8 +1099,6 @@ dependencies = [
 [[package]]
 name = "grammers-mtsender"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c64ff5c7118f05f001416db0cca3ccac30c4163e2efc0243792fbd779468821"
 dependencies = [
  "bytes",
  "grammers-crypto",
@@ -3441,7 +3439,7 @@ dependencies = [
 
 [[package]]
 name = "vasya-channel-email"
-version = "0.14.3"
+version = "0.14.4"
 dependencies = [
  "async-imap",
  "async-trait",
@@ -3460,7 +3458,7 @@ dependencies = [
 
 [[package]]
 name = "vasya-channel-whatsapp"
-version = "0.14.3"
+version = "0.14.4"
 dependencies = [
  "async-trait",
  "hmac",
@@ -3502,7 +3500,7 @@ dependencies = [
 
 [[package]]
 name = "vasya-server"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "async-graphql",

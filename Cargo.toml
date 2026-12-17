@@ -4,7 +4,7 @@ exclude = ["sidecars/whatsapp-personal"]
 members = ["crates/vasya-channel", "crates/vasya-channel-email", "crates/vasya-channel-whatsapp", "crates/vasya-core", "crates/vasya-server", "crates/vasya-store"]
 
 [workspace.package]
-version = "0.14.3"
+version = "0.14.4"
 edition = "2021"
 license = "Unlicense"
 
@@ -13,3 +13,8 @@ license = "Unlicense"
 # Cargo.toml: Cargo ignores [patch] in dependencies.
 [patch.crates-io]
 grammers-session = { path = "vendor/grammers-session" }
+# grammers-mtsender 0.8.1 turns a read error into an InvocationError through two
+# From impls that call each other: the first network drop with a request in
+# flight overflows the stack and aborts the process. The vendored copy maps
+# each variant directly. Consumers must repeat this patch as well.
+grammers-mtsender = { path = "vendor/grammers-mtsender" }
