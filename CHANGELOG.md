@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.14.5] - 2026-12-18
+
+### Fixed
+- **Files and pictures reach WhatsApp groups again.** whatsapp-rust 0.8.0 fails group sends with `400 bad-request` since 2026-12-07: WhatsApp now refuses the per-member identity lookup the library makes before encrypting for a group (upstream #2233, #2256, #2257). The fix is on whatsapp-rust main but not released yet (upstream #2387), so the sidecar pins all whatsapp-rust crates to main at `f793a89` through `[patch.crates-io]` until 0.8.1 ships. vasya-whatsapp-personal 0.6.2.
+- **Sending to a number that is not on WhatsApp says so plainly** (404 with the number) instead of a generic send error. vasya-whatsapp-personal 0.6.1.
+
 ## [0.14.4] - 2026-12-17
 
 ### Fixed

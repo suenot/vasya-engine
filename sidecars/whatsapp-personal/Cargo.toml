@@ -1,6 +1,6 @@
 [package]
 name = "vasya-whatsapp-personal"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
 license = "Unlicense"
 description = "Optional sidecar: links a personal WhatsApp number as a Web device for vasya-server. Breaks WhatsApp's terms; can get the number banned."
@@ -19,3 +19,18 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 log = "0.4"
 env_logger = "0.11"
+
+# whatsapp-rust 0.8.0 fails every group send with 400 bad-request since 2026-12-07 (upstream #2233).
+# The fixes (#2233, #2256, #2257) are on main but not released yet (upstream #2387): pin main until 0.8.1.
+[patch.crates-io]
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "f793a8999f6b2009151d0db0ed047890c9864583" }
+wacore = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "f793a8999f6b2009151d0db0ed047890c9864583" }
+wacore-appstate = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "f793a8999f6b2009151d0db0ed047890c9864583" }
+wacore-binary = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "f793a8999f6b2009151d0db0ed047890c9864583" }
+wacore-derive = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "f793a8999f6b2009151d0db0ed047890c9864583" }
+wacore-libsignal = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "f793a8999f6b2009151d0db0ed047890c9864583" }
+wacore-noise = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "f793a8999f6b2009151d0db0ed047890c9864583" }
+waproto = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "f793a8999f6b2009151d0db0ed047890c9864583" }
+whatsapp-rust-sqlite-storage = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "f793a8999f6b2009151d0db0ed047890c9864583" }
+whatsapp-rust-tokio-transport = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "f793a8999f6b2009151d0db0ed047890c9864583" }
+whatsapp-rust-ureq-http-client = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "f793a8999f6b2009151d0db0ed047890c9864583" }

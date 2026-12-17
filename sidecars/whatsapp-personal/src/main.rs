@@ -507,6 +507,7 @@ async fn send(State(app): State<Shared>, Path((owner, account)): Path<(String, S
     }
     let jid: Jid = b.to.parse().or_else(|_| fail(StatusCode::BAD_REQUEST, "invalid recipient"))?;
     let _ = live.client.wait_for_session_ready(std::time::Duration::from_secs(40)).await;
+    ensure_registered(&live.client, &jid).await?;
     let sent = match live.client.send_text(jid.clone(), b.text.clone()).await {
         Ok(s) => s,
         // A rejected or never-sent message was not delivered, so one repeat cannot duplicate it
@@ -516,12 +517,12 @@ async fn send(State(app): State<Shared>, Path((owner, account)): Path<(String, S
             let _ = live.client.wait_for_session_ready(std::time::Duration::from_secs(40)).await;
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             live.client.send_text(jid.clone(), b.text).await.or_else(|e| {
-                log::error!("text send to {jid} failed again: {e}");
+                log::error!("text send to {jid} failed again: {e} ({e:?})");
                 fail(StatusCode::BAD_GATEWAY, format!("send failed: {e}"))
             })?
         }
         Err(e) => {
-            log::error!("text send to {jid} failed: {e}");
+            log::error!("text send to {jid} failed: {e} ({e:?})");
             return fail(StatusCode::BAD_GATEWAY, format!("send failed: {e}"));
         }
     };
@@ -570,6 +571,27 @@ async fn edit(State(app): State<Shared>, Path((owner, account)): Path<(String, S
         }
     }
     Ok(Json(json!({ "ok": true })))
+}
+
+/// A phone number that is not on WhatsApp has no devices, and the server answers the send's
+/// device or key query with a bare "400 bad-request". Ask first, so the caller gets a plain
+/// "not on WhatsApp" instead of a retried 502. Groups, LIDs and "me" skip the check.
+async fn ensure_registered(client: &Client, jid: &Jid) -> ApiResult<()> {
+    if !jid.is_pn() || client.pn().map(|own| own.user == jid.user).unwrap_or(false) {
+        return Ok(());
+    }
+    match client.contacts().is_on_whatsapp(std::slice::from_ref(jid)).await {
+        Ok(found) if found.iter().any(|r| r.is_registered) => Ok(()),
+        Ok(_) => {
+            log::warn!("send to {jid} refused: the number is not on WhatsApp");
+            fail(StatusCode::NOT_FOUND, format!("{} is not on WhatsApp", jid.user))
+        }
+        // The check is only a courtesy: if it fails, let the send itself try and report.
+        Err(e) => {
+            log::warn!("registration check for {jid} failed, sending anyway: {e:?}");
+            Ok(())
+        }
+    }
 }
 
 fn retryable_send_error(e: &str) -> bool {
@@ -654,6 +676,7 @@ async fn send_media(State(app): State<Shared>, Path((owner, account)): Path<(Str
     };
     let uploaded = started.elapsed();
     let _ = live.client.wait_for_session_ready(std::time::Duration::from_secs(40)).await;
+    ensure_registered(&live.client, &jid).await?;
     let sent = match live.client.send_message(jid.clone(), message.clone()).await {
         Ok(s) => s,
         // Only a send that never left (link down) is repeated, so nothing is delivered twice.
