@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-19
+
+### Added
+- **The pairing state names the linked number.** `GET /whatsapp/accounts/{acc}/pairing` now returns `phone` ("+<digits>") while a personal account is connected, so an app can show a `https://wa.me/<number>` QR code that opens a WhatsApp chat with the owner (VasyaApp "My QR code"). The sidecar reads the number from the live session on each state request; no extra WhatsApp traffic. Older sidecars leave the field out. vasya-server 0.4.0, vasya-whatsapp-personal 0.7.0.
+
 ## [0.14.7] - 2026-12-18
 
 ### Fixed

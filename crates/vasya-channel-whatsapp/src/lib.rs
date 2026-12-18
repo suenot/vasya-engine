@@ -1061,7 +1061,7 @@ mod tests {
             Ok(())
         }
         async fn state(&self, _: &str) -> Result<Pairing, String> {
-            Ok(Pairing { state: "waiting_qr".into(), qr: Some("2@abc".into()) })
+            Ok(Pairing { state: "waiting_qr".into(), qr: Some("2@abc".into()), phone: None })
         }
         async fn send(&self, _: &str, to: &str, _: &str) -> Result<String, String> {
             assert!(to.ends_with("@s.whatsapp.net"));

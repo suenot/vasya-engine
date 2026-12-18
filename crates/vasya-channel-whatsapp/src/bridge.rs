@@ -19,6 +19,9 @@ pub struct Pairing {
     /// While waiting: the text to draw as a QR code and scan in WhatsApp > Linked devices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qr: Option<String>,
+    /// While connected: the linked number itself, "+<digits>" (older sidecars leave it out).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
 }
 
 #[async_trait]
