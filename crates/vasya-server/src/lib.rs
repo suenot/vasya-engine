@@ -2366,7 +2366,7 @@ mod tests {
         impl vasya_channel_whatsapp::PersonalBridge for FakeBridge {
             async fn start(&self, _: &str) -> Result<(), String> { Ok(()) }
             async fn state(&self, _: &str) -> Result<vasya_channel_whatsapp::Pairing, String> {
-                Ok(vasya_channel_whatsapp::Pairing { state: "waiting_qr".into(), qr: Some("2@qr".into()) })
+                Ok(vasya_channel_whatsapp::Pairing { state: "waiting_qr".into(), qr: Some("2@qr".into()), phone: Some("+15550001111".into()) })
             }
             async fn send(&self, _: &str, _: &str, _: &str) -> Result<String, String> { Ok("wamid.P".into()) }
             async fn remove(&self, _: &str) -> Result<(), String> { Ok(()) }
@@ -2445,7 +2445,9 @@ mod tests {
             let acc = add(&app, serde_json::json!({"kind":"personal","label":"Me","accept_tos_risk":true})).await;
             let id = acc["account_id"].as_str().unwrap().to_string();
             let res = app.clone().oneshot(req("GET", &format!("/api/v1/whatsapp/accounts/{id}/pairing"), None)).await.unwrap();
-            assert_eq!(body_json(res).await["qr"], "2@qr");
+            let pairing = body_json(res).await;
+            assert_eq!(pairing["qr"], "2@qr");
+            assert_eq!(pairing["phone"], "+15550001111");
 
             // the sidecar pushes a message: wrong token is refused, right token stores it
             let owner = vasya_channel_whatsapp::owner_key("local");

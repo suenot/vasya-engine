@@ -41,6 +41,9 @@ struct Pairing {
     state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     qr: Option<String>,
+    /// The linked number itself ("+<digits>"), filled in only while connected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phone: Option<String>,
 }
 
 struct Live {
@@ -439,7 +442,7 @@ async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), S
     let store = SqliteStore::open(path.to_str().ok_or("bad path")?)
         .await
         .map_err(|e| format!("session storage failed: {e}"))?;
-    let state = Arc::new(Mutex::new(Pairing { state: "starting", qr: None }));
+    let state = Arc::new(Mutex::new(Pairing { state: "starting", qr: None, phone: None }));
     let (s_qr, s_ok, s_out) = (state.clone(), state.clone(), state.clone());
     let (a2, owner2, account2) = (app.clone(), owner.to_string(), account.to_string());
     let (a3, owner3, account3) = (app.clone(), owner.to_string(), account.to_string());
@@ -463,7 +466,7 @@ async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), S
         .on_qr_code(move |code, _t| {
             let s = s_qr.clone();
             async move {
-                *s.lock().unwrap() = Pairing { state: "waiting_qr", qr: Some(code) };
+                *s.lock().unwrap() = Pairing { state: "waiting_qr", qr: Some(code), phone: None };
             }
         })
         .on_connected(move |c| {
@@ -471,7 +474,7 @@ async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), S
             let (app, owner, account) = (a4.clone(), owner4.clone(), account4.clone());
             let first = !backfilled.swap(true, Ordering::SeqCst);
             async move {
-                *s.lock().unwrap() = Pairing { state: "connected", qr: None };
+                *s.lock().unwrap() = Pairing { state: "connected", qr: None, phone: None };
                 // Name the groups already known to the server (earlier history had no subjects).
                 tokio::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -485,7 +488,7 @@ async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), S
         .on_logged_out(move |_i| {
             let s = s_out.clone();
             async move {
-                *s.lock().unwrap() = Pairing { state: "logged_out", qr: None };
+                *s.lock().unwrap() = Pairing { state: "logged_out", qr: None, phone: None };
             }
         })
         .on_message(move |ctx| {
@@ -597,7 +600,14 @@ async fn state(State(app): State<Shared>, Path((owner, account)): Path<(String, 
     let key = key_of(&owner, &account)?;
     let live = app.live.lock().await.get(&key).cloned();
     match live {
-        Some(l) => Ok(Json(l.state.lock().unwrap().clone())),
+        Some(l) => {
+            let mut p = l.state.lock().unwrap().clone();
+            // The app draws a wa.me QR code from it (the "My QR code" screen).
+            if p.state == "connected" {
+                p.phone = l.client.pn().map(|j| format!("+{}", j.user));
+            }
+            Ok(Json(p))
+        }
         None => fail(StatusCode::NOT_FOUND, "session not started"),
     }
 }

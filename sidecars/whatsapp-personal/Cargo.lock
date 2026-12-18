@@ -2589,7 +2589,7 @@ dependencies = [
 
 [[package]]
 name = "vasya-whatsapp-personal"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "axum",
  "env_logger",
