@@ -46,6 +46,10 @@ pub trait PersonalBridge: Send + Sync {
     async fn edit(&self, _session: &str, _to: &str, _message_id: &str, _text: &str) -> Result<(), String> {
         Err("this sidecar cannot edit messages".into())
     }
+    /// Delete one of our own messages for everyone in the chat.
+    async fn revoke(&self, _session: &str, _to: &str, _message_id: &str) -> Result<(), String> {
+        Err("this sidecar cannot delete messages".into())
+    }
 }
 
 pub struct HttpBridge {
@@ -98,6 +102,9 @@ impl PersonalBridge for HttpBridge {
     }
     async fn edit(&self, session: &str, to: &str, message_id: &str, text: &str) -> Result<(), String> {
         self.call(reqwest::Method::POST, &format!("/sessions/{session}/edit"), Some(json!({ "to": to, "message_id": message_id, "text": text }))).await.map(|_| ())
+    }
+    async fn revoke(&self, session: &str, to: &str, message_id: &str) -> Result<(), String> {
+        self.call(reqwest::Method::POST, &format!("/sessions/{session}/revoke"), Some(json!({ "to": to, "message_id": message_id }))).await.map(|_| ())
     }
     async fn remove(&self, session: &str) -> Result<(), String> {
         self.call(reqwest::Method::DELETE, &format!("/sessions/{session}"), None).await.map(|_| ())

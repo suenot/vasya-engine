@@ -282,6 +282,26 @@ pub async fn edit_message(
         .map_err(provider_error)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteBody {
+    message_ids: Vec<String>,
+}
+
+/// Delete messages of a personal account: our own for everyone, others' only from this history (human session only).
+pub async fn delete_messages(
+    State(ctx): State<Arc<ServerContext>>,
+    Extension(user): Extension<UserId>,
+    Path((acc, chat)): Path<(String, String)>,
+    Json(body): Json<DeleteBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let deleted = provider(&ctx)?
+        .personal_delete(&user.0, &acc, &chat, &body.message_ids)
+        .await
+        .map_err(provider_error)?;
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
 /// The profile picture of a chat or sender of a personal account (human session only).
 pub async fn avatar(
     State(ctx): State<Arc<ServerContext>>,

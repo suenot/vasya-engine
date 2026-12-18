@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.14.6] - 2026-12-18
+
+### Added
+- **Delete messages in personal WhatsApp chats.** `POST /whatsapp/accounts/{acc}/chats/{chat}/messages/delete` with `{"messageIds": [...]}` (up to 100) removes your own messages for everyone in the chat. A message from someone else cannot be revoked by us, so it is only dropped from the history kept here; the phone still has it. If one revoke fails, the ones that went through stay deleted and the call reports the error. Before, the app answered "'delete_messages' is not available for WhatsApp accounts yet". vasya-server 0.3.5, vasya-whatsapp-personal 0.6.3 (new `/sessions/{owner}/{account}/revoke`).
+
 ## [0.14.5] - 2026-12-18
 
 ### Fixed
