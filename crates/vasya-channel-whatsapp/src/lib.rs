@@ -540,6 +540,9 @@ impl WhatsAppProvider {
         if !matches!(a.kind, AccountKind::Personal) {
             return Err(ProviderError::NotFound("WhatsApp account not found".into()));
         }
+        if let (true, Some(phones)) = (m.rename, &m.phones) {
+            return self.apply_phone_titles(owner, account, phones).await;
+        }
         if m.id.is_empty() || m.id.len() > 128 || m.chat.is_empty() || m.chat.len() > 128 || m.chat.chars().any(char::is_control) {
             return Err(invalid("invalid message"));
         }
@@ -593,6 +596,32 @@ impl WhatsAppProvider {
         if stored && live {
             // Live only: history rows must not bring back what was read long ago. Answering reads the chat.
             self.adjust_unread(owner, account, &chat, |u| if outgoing { *u = 0 } else { *u = u.saturating_add(1) }).await?;
+        }
+        Ok(())
+    }
+
+    /// Phone numbers of chats keyed by a hidden id: a chat whose title is still no name gets "+<digits>".
+    /// Unknown chats are left alone (no empty chats are made); the account is written once, only on a change.
+    async fn apply_phone_titles(&self, owner: &str, account: &str, phones: &std::collections::BTreeMap<String, String>) -> Result<(), ProviderError> {
+        if phones.len() > bridge::MAX_PHONES_PER_PUSH {
+            return Err(invalid("too many phone titles"));
+        }
+        let _g = self.write_lock.lock().await;
+        let mut acct = self.load(owner, account)?;
+        let mut changed = 0usize;
+        for (chat_id, title) in phones {
+            if !bridge::is_phone_title(title) {
+                continue;
+            }
+            if let Some(chat) = acct.chats.get_mut(chat_id) {
+                if chat.title != *title && bridge::is_placeholder_title(&chat.title, chat_id) {
+                    chat.title = title.clone();
+                    changed += 1;
+                }
+            }
+        }
+        if changed > 0 {
+            self.store.save(owner, account, &acct).map_err(store_err)?;
         }
         Ok(())
     }
@@ -1053,6 +1082,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn phone_titles_name_only_unnamed_chats() {
+        let (p, _) = provider(1000);
+        p.set_personal_bridge(Arc::new(FakeBridge::default()));
+        let a = p.add_personal_account("u1", "Mine", true).await.unwrap();
+        let owner = owner_key("u1");
+        let msg = |id: &str, chat: &str, title: Option<&str>| IngestMessage { id: id.into(), chat: chat.into(), title: title.map(Into::into), sender: None, outgoing: false, text: "hi".into(), ts: 0, media: None, rename: false, sender_id: None, unread: None, phones: None };
+        // A chat keyed by a hidden id with no name, one with a push name, one renamed to its raw jid.
+        p.personal_ingest(&owner, &a.account_id, msg("L1", "100000000000001@lid", None)).await.unwrap();
+        p.personal_ingest(&owner, &a.account_id, msg("L2", "100000000000002@lid", Some("Ann"))).await.unwrap();
+        p.personal_ingest(&owner, &a.account_id, msg("L3", "100000000000003@lid", Some("100000000000003@lid"))).await.unwrap();
+        let phones = |pairs: &[(&str, &str)]| IngestMessage {
+            id: "phones".into(), chat: String::new(), title: None, sender: None, outgoing: false, text: String::new(), ts: 0, media: None, rename: true, sender_id: None, unread: None,
+            phones: Some(pairs.iter().map(|(c, t)| (c.to_string(), t.to_string())).collect()),
+        };
+        let push = phones(&[
+            ("100000000000001@lid", "+15550000001"),
+            ("100000000000002@lid", "+15550000002"),
+            ("100000000000003@lid", "+15550000003"),
+            ("100000000000009@lid", "+15550000009"),
+            ("100000000000001@lid ", "not a phone"),
+        ]);
+        p.personal_ingest(&owner, &a.account_id, push).await.unwrap();
+        let titles = || async {
+            let c = p.list_chats(&Caller::new("u1"), &AccountId(a.account_id.clone()), page()).await.unwrap();
+            c.into_iter().map(|c| (c.id.0, c.title)).collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let t = titles().await;
+        assert_eq!(t.len(), 3, "a phone title never creates a chat");
+        assert_eq!(t["100000000000001@lid"], "+15550000001");
+        assert_eq!(t["100000000000002@lid"], "Ann", "a push name is never overwritten");
+        assert_eq!(t["100000000000003@lid"], "+15550000003");
+        // A changed number replaces the earlier phone title; a bad title is ignored.
+        p.personal_ingest(&owner, &a.account_id, phones(&[("100000000000001@lid", "+15550000011"), ("100000000000003@lid", "+1 555")])).await.unwrap();
+        let t = titles().await;
+        assert_eq!(t["100000000000001@lid"], "+15550000011");
+        assert_eq!(t["100000000000003@lid"], "+15550000003");
+        // A name that arrives later wins over the number.
+        p.personal_ingest(&owner, &a.account_id, msg("L4", "100000000000001@lid", Some("Bob"))).await.unwrap();
+        p.personal_ingest(&owner, &a.account_id, phones(&[("100000000000001@lid", "+15550000001")])).await.unwrap();
+        assert_eq!(titles().await["100000000000001@lid"], "Bob");
+        // Too many in one push is refused.
+        let many: Vec<(String, String)> = (0..=bridge::MAX_PHONES_PER_PUSH).map(|i| (format!("{i}@lid"), "+15550000001".to_string())).collect();
+        let refs: Vec<(&str, &str)> = many.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        assert!(p.personal_ingest(&owner, &a.account_id, phones(&refs)).await.is_err());
+    }
+
+    #[test]
+    fn placeholder_titles() {
+        use bridge::{is_phone_title, is_placeholder_title};
+        assert!(is_phone_title("+15550000001"));
+        assert!(!is_phone_title("15550000001") && !is_phone_title("+1 555 000") && !is_phone_title("+1234") && !is_phone_title("+1234567890123456"));
+        for t in ["", "  ", "100000000000001@lid", "100000000000001:3@lid", "15550000001@s.whatsapp.net", "1@hosted.lid", "+15550000001", "15550000001"] {
+            assert!(is_placeholder_title(t, "15550000001"), "{t:?} is no name");
+        }
+        for t in ["Ann", "+1 555 Office", "120363@g.us", "abc@lid", "Contact 1234"] {
+            assert!(!is_placeholder_title(t, "100000000000001@lid"), "{t:?} is a name");
+        }
+    }
+
+    #[tokio::test]
     async fn personal_account_needs_risk_ack_and_bridge_then_ingests_sends_and_removes() {
         let (p, _) = provider(1000);
         // no sidecar configured
@@ -1075,7 +1164,7 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
         p.set_notifier(Arc::new(move |e| sink.lock().unwrap().push(e)));
-        let m = |id: &str, out: bool| IngestMessage { id: id.into(), chat: "79001112233".into(), title: Some("Ivan".into()), sender: Some("Ivan".into()), outgoing: out, text: "yo".into(), ts: 0, media: None, rename: false, sender_id: None, unread: None };
+        let m = |id: &str, out: bool| IngestMessage { id: id.into(), chat: "79001112233".into(), title: Some("Ivan".into()), sender: Some("Ivan".into()), outgoing: out, text: "yo".into(), ts: 0, media: None, rename: false, sender_id: None, unread: None, phones: None };
         p.personal_ingest(&owner, &a.account_id, m("A", false)).await.unwrap();
         p.personal_ingest(&owner, &a.account_id, m("A", false)).await.unwrap(); // duplicate
         p.personal_ingest(&owner, &a.account_id, m("B", true)).await.unwrap();
@@ -1089,21 +1178,21 @@ mod tests {
         assert!(p.personal_ingest(&owner_key("u2"), &a.account_id, m("C", false)).await.is_err());
 
         // A title-only push renames an existing chat and never creates an empty one.
-        let rename = |chat: &str, title: &str| IngestMessage { id: "rename".into(), chat: chat.into(), title: Some(title.into()), sender: None, outgoing: false, text: String::new(), ts: 0, media: None, rename: true, sender_id: None, unread: None };
+        let rename = |chat: &str, title: &str| IngestMessage { id: "rename".into(), chat: chat.into(), title: Some(title.into()), sender: None, outgoing: false, text: String::new(), ts: 0, media: None, rename: true, sender_id: None, unread: None, phones: None };
         p.personal_ingest(&owner, &a.account_id, rename("79001112233", "Ivan Petrov")).await.unwrap();
         p.personal_ingest(&owner, &a.account_id, rename("120363@g.us", "Group")).await.unwrap();
         let chats = p.list_chats(&Caller::new("u1"), &AccountId(a.account_id.clone()), page()).await.unwrap();
         assert_eq!(chats.len(), 1, "a rename does not create chats");
         assert_eq!(chats[0].title, "Ivan Petrov");
         // An attachment is described on the message and only known ones reach the sidecar.
-        let photo = IngestMessage { id: "P1".into(), chat: "79001112233".into(), title: None, sender: Some("Ivan".into()), outgoing: false, text: String::new(), ts: 0, media: Some(vasya_channel::MediaRef { kind: "image".into(), mime: Some("image/jpeg".into()), name: None, size: Some(3) }), rename: false, sender_id: None, unread: None };
+        let photo = IngestMessage { id: "P1".into(), chat: "79001112233".into(), title: None, sender: Some("Ivan".into()), outgoing: false, text: String::new(), ts: 0, media: Some(vasya_channel::MediaRef { kind: "image".into(), mime: Some("image/jpeg".into()), name: None, size: Some(3) }), rename: false, sender_id: None, unread: None, phones: None };
         p.personal_ingest(&owner, &a.account_id, photo).await.unwrap();
         let with_media = p.history(&Caller::new("u1"), &AccountId(a.account_id.clone()), &ChatId("79001112233".into()), page()).await.unwrap();
         assert_eq!(with_media.iter().filter(|m| m.media.as_ref().is_some_and(|x| x.kind == "image")).count(), 1);
         assert!(matches!(p.personal_media("u1", &a.account_id, "A").await, Err(ProviderError::NotFound(_))), "text message has no attachment");
         // Pictures: only JIDs the account knows (a chat, or the id of a group sender) go to the sidecar.
-        let member = IngestMessage { id: "G1".into(), chat: "120363@g.us".into(), title: Some("Team".into()), sender: Some("Ann".into()), outgoing: false, text: "hi".into(), ts: 0, media: None, rename: false, sender_id: Some("5550001".into()), unread: None };
-        let earlier = IngestMessage { id: "G0".into(), chat: "120363@g.us".into(), title: None, sender: Some("Ann".into()), outgoing: false, text: "before".into(), ts: 0, media: None, rename: false, sender_id: None, unread: None };
+        let member = IngestMessage { id: "G1".into(), chat: "120363@g.us".into(), title: Some("Team".into()), sender: Some("Ann".into()), outgoing: false, text: "hi".into(), ts: 0, media: None, rename: false, sender_id: Some("5550001".into()), unread: None, phones: None };
+        let earlier = IngestMessage { id: "G0".into(), chat: "120363@g.us".into(), title: None, sender: Some("Ann".into()), outgoing: false, text: "before".into(), ts: 0, media: None, rename: false, sender_id: None, unread: None, phones: None };
         p.personal_ingest(&owner, &a.account_id, earlier).await.unwrap();
         p.personal_ingest(&owner, &a.account_id, member).await.unwrap();
         let team = p.history(&Caller::new("u1"), &AccountId(a.account_id.clone()), &ChatId("120363@g.us".into()), page()).await.unwrap();
@@ -1113,7 +1202,7 @@ mod tests {
         assert!(matches!(p.personal_send_media("u1", &a.account_id, "79001112233", vec![], "image/png", None, None).await, Err(ProviderError::InvalidInput(_))));
         assert!(matches!(p.personal_send_media("u1", &a.account_id, "79001112233", vec![1], "image/png", None, None).await, Err(ProviderError::Other(m)) if m.contains("cannot send files")));
         // Unread: live incoming messages count, history does not, reading or answering clears.
-        let live = |id: &str, out: bool, ts: i64| IngestMessage { id: id.into(), chat: "5550009".into(), title: None, sender: None, outgoing: out, text: "x".into(), ts, media: None, rename: false, sender_id: None, unread: None };
+        let live = |id: &str, out: bool, ts: i64| IngestMessage { id: id.into(), chat: "5550009".into(), title: None, sender: None, outgoing: out, text: "x".into(), ts, media: None, rename: false, sender_id: None, unread: None, phones: None };
         let before = p.personal_unread("u1", &a.account_id).await.unwrap().get("5550009").copied().unwrap_or(0);
         p.personal_ingest(&owner, &a.account_id, live("U1", false, 0)).await.unwrap();
         p.personal_ingest(&owner, &a.account_id, live("U2", false, 0)).await.unwrap();
@@ -1124,7 +1213,7 @@ mod tests {
         p.personal_ingest(&owner, &a.account_id, live("U3", false, 0)).await.unwrap();
         p.personal_ingest(&owner, &a.account_id, live("U4", true, 0)).await.unwrap();
         assert!(!p.personal_unread("u1", &a.account_id).await.unwrap().contains_key("5550009"), "answering reads the chat");
-        let mark = IngestMessage { id: "read".into(), chat: "5550009".into(), title: None, sender: None, outgoing: false, text: String::new(), ts: 0, media: None, rename: true, sender_id: None, unread: Some(1) };
+        let mark = IngestMessage { id: "read".into(), chat: "5550009".into(), title: None, sender: None, outgoing: false, text: String::new(), ts: 0, media: None, rename: true, sender_id: None, unread: Some(1), phones: None };
         p.personal_ingest(&owner, &a.account_id, mark).await.unwrap();
         assert_eq!(p.personal_unread("u1", &a.account_id).await.unwrap()["5550009"], 1, "marked unread on the phone");
         // Edits: only personal numbers, only existing own text messages, and the sidecar must support it.
@@ -1133,7 +1222,7 @@ mod tests {
         assert!(matches!(p.personal_edit("u1", &a.account_id, "79001112233", "no-such-id", "hi").await, Err(ProviderError::NotFound(_))));
         // Deletes: our own messages are revoked for everyone, others' are only dropped from the history here.
         let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let d = |id: &str, out: bool| IngestMessage { id: id.into(), chat: "4440123".into(), title: Some("Del".into()), sender: Some("Del".into()), outgoing: out, text: "x".into(), ts: 0, media: None, rename: false, sender_id: None, unread: None };
+        let d = |id: &str, out: bool| IngestMessage { id: id.into(), chat: "4440123".into(), title: Some("Del".into()), sender: Some("Del".into()), outgoing: out, text: "x".into(), ts: 0, media: None, rename: false, sender_id: None, unread: None, phones: None };
         for (id, out) in [("DA", false), ("DB", true), ("boom", true), ("DC", true)] {
             p.personal_ingest(&owner, &a.account_id, d(id, out)).await.unwrap();
         }
@@ -1147,9 +1236,9 @@ mod tests {
         assert!(matches!(p.personal_delete("u1", &a.account_id, "4440123", &ids(&["DC", "boom"])).await, Err(ProviderError::Other(m)) if m.contains("revoke refused")));
         assert_eq!(left().await, ids(&["boom"]), "what went through is gone, the refused one stays");
         // A two-person group names its only other member: stored names learn the id from the hint.
-        let bob = IngestMessage { id: "B1".into(), chat: "777@g.us".into(), title: Some("Duo".into()), sender: Some("Bob".into()), outgoing: false, text: "hey".into(), ts: 0, media: None, rename: false, sender_id: None, unread: None };
+        let bob = IngestMessage { id: "B1".into(), chat: "777@g.us".into(), title: Some("Duo".into()), sender: Some("Bob".into()), outgoing: false, text: "hey".into(), ts: 0, media: None, rename: false, sender_id: None, unread: None, phones: None };
         p.personal_ingest(&owner, &a.account_id, bob).await.unwrap();
-        let hint = IngestMessage { id: "hint".into(), chat: "777@g.us".into(), title: None, sender: None, outgoing: false, text: String::new(), ts: 0, media: None, rename: true, sender_id: Some("6660002".into()), unread: None };
+        let hint = IngestMessage { id: "hint".into(), chat: "777@g.us".into(), title: None, sender: None, outgoing: false, text: String::new(), ts: 0, media: None, rename: true, sender_id: Some("6660002".into()), unread: None, phones: None };
         p.personal_ingest(&owner, &a.account_id, hint).await.unwrap();
         let duo = p.history(&Caller::new("u1"), &AccountId(a.account_id.clone()), &ChatId("777@g.us".into()), page()).await.unwrap();
         assert_eq!(duo[0].sender_id.as_deref(), Some("6660002"));
