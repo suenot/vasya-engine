@@ -12,11 +12,13 @@
 //!   VASYA_WA_PERSONAL_PORT   loopback port (default 8788)
 //!   VASYA_SERVER_URL         vasya-server base URL (default http://127.0.0.1:8787)
 
+mod lid;
 mod ogg;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
@@ -274,6 +276,68 @@ async fn post_ingest(app: &Shared, owner: &str, account: &str, body: &(impl Seri
     }
 }
 
+/// Tell the server the phone numbers of chats keyed by a hidden id (chat id to "+<digits>").
+/// The server applies a number only while the chat has no name, so a push can be repeated.
+async fn push_phones(app: &Shared, owner: &str, account: &str, titles: BTreeMap<String, String>) -> usize {
+    let n = titles.len();
+    for part in lid::chunked(titles, lid::PHONES_PER_PUSH) {
+        let body = json!({ "id": "phones", "chat": "", "outgoing": false, "text": "", "rename": true, "phones": part });
+        post_ingest(app, owner, account, &body).await;
+    }
+    n
+}
+
+/// Our own LID user, left out of phone titles (that chat is "+<number> (You)").
+fn own_lid(client: &Client) -> Option<String> {
+    client.lid().map(|j| j.user.to_string())
+}
+
+/// The phone number behind a LID from the library's local LID-to-phone store (no network call).
+async fn stored_phone(client: &Client, lid_user: &str) -> Option<String> {
+    let jid: Jid = lid::lid_chat(lid_user).parse().ok()?;
+    match client.get_lid_pn_entry(&jid).await {
+        Ok(entry) => entry.map(|e| e.phone_number.to_string()),
+        Err(e) => {
+            log::debug!("LID lookup failed: {e:?}");
+            None
+        }
+    }
+}
+
+/// Every LID-to-phone pair the local store knows, pushed once per session start, so chats
+/// stored earlier under a hidden id get their numbers. The server skips chats it does not have.
+async fn push_stored_phones(app: &Shared, owner: &str, account: &str, client: &Client) {
+    match client.persistence_manager().backend().get_all_lid_mappings().await {
+        Ok(all) => {
+            let own = own_lid(client);
+            let titles = lid::phone_titles(all.iter().map(|m| (m.lid.as_str(), m.phone_number.as_str())), own.as_deref());
+            let n = push_phones(app, owner, account, titles).await;
+            log::info!("phone numbers of hidden-id chats pushed: {n}");
+        }
+        Err(e) => log::warn!("could not read the LID-to-phone store: {e:?}"),
+    }
+}
+
+/// After a send to a phone number: WhatsApp keeps the chat under the contact's LID, so that
+/// chat gets the number we sent to. Runs apart from the send (the server may be busy with it).
+fn push_sent_phone(app: &Shared, owner: &str, account: &str, client: &Arc<Client>, to: &Jid) {
+    let Some(pn) = lid::pn_user(&to.to_string()).map(str::to_string) else { return };
+    let (app, owner, account, client, to) = (app.clone(), owner.to_string(), account.to_string(), client.clone(), to.clone());
+    tokio::spawn(async move {
+        let entry = match client.get_lid_pn_entry(&to).await {
+            Ok(Some(e)) => e,
+            Ok(None) => return,
+            Err(e) => {
+                log::debug!("LID lookup after a send failed: {e:?}");
+                return;
+            }
+        };
+        let own = own_lid(&client);
+        let titles = lid::phone_titles([(entry.lid.as_ref(), pn.as_str())], own.as_deref());
+        push_phones(&app, &owner, &account, titles).await;
+    });
+}
+
 /// Newest messages kept per chat from a history sync; older ones stay on the phone.
 const HISTORY_PER_CHAT: usize = 50;
 
@@ -340,6 +404,16 @@ async fn ingest_history(app: &Shared, owner: &str, account: &str, client: &Clien
         }
     }
     log::info!("history sync: pushed {sent} messages from {} chats", sync.conversations.len());
+    // Hidden-id chats of this sync get their phone numbers (the sync lists the pairs).
+    let pairs = lid::history_pairs(
+        sync.phone_number_to_lid_mappings.iter().map(|m| (m.lid_jid.as_deref(), m.pn_jid.as_deref())),
+        sync.conversations.iter().map(|c| (c.id.as_str(), c.pn_jid.as_deref())),
+    );
+    let own = own_lid(client);
+    let numbered = push_phones(app, owner, account, lid::phone_titles(pairs, own.as_deref())).await;
+    if numbered > 0 {
+        log::info!("history sync: phone numbers of {numbered} hidden-id chats pushed");
+    }
     push_group_titles(app, owner, account, client).await;
 }
 
@@ -371,6 +445,11 @@ async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), S
     let (a3, owner3, account3) = (app.clone(), owner.to_string(), account.to_string());
     let (a5, owner5, account5) = (app.clone(), owner.to_string(), account.to_string());
     let (a4, owner4, account4) = (app.clone(), owner.to_string(), account.to_string());
+    let (a6, owner6, account6) = (app.clone(), owner.to_string(), account.to_string());
+    // LID chats already given a phone number (or found to have none) in this run: one lookup per chat.
+    let numbered: Arc<Mutex<HashSet<String>>> = Default::default();
+    // The local LID-to-phone store is pushed once per start, not on every reconnect.
+    let backfilled = Arc::new(AtomicBool::new(false));
     let bot = Bot::builder()
         .with_backend(store)
         // How the device is listed under Linked devices on the phone. The library default is
@@ -390,12 +469,16 @@ async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), S
         .on_connected(move |c| {
             let s = s_ok.clone();
             let (app, owner, account) = (a4.clone(), owner4.clone(), account4.clone());
+            let first = !backfilled.swap(true, Ordering::SeqCst);
             async move {
                 *s.lock().unwrap() = Pairing { state: "connected", qr: None };
                 // Name the groups already known to the server (earlier history had no subjects).
                 tokio::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                     push_group_titles(&app, &owner, &account, &c).await;
+                    if first {
+                        push_stored_phones(&app, &owner, &account, &c).await;
+                    }
                 });
             }
         })
@@ -407,6 +490,7 @@ async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), S
         })
         .on_message(move |ctx| {
             let (app, owner, account) = (a2.clone(), owner2.clone(), account2.clone());
+            let numbered = numbered.clone();
             async move {
                 let info = &ctx.info;
                 if info.is_status_stanza {
@@ -439,6 +523,22 @@ async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), S
                 let title = (!outgoing && !info.source.is_group && !push.is_empty()).then_some(push);
                 let body = Ingest { id: info.id.to_string(), chat, title, sender, outgoing, text, ts: 0, media, rename: false, sender_id };
                 post_ingest(&app, &owner, &account, &body).await;
+                // A chat keyed by a hidden id: give it the contact's number once per run (the
+                // message states it, else the local store knows it).
+                let chat_jid = info.source.chat.to_string();
+                if let Some(lid_user) = lid::lid_user(&chat_jid) {
+                    if numbered.lock().unwrap().insert(lid_user.to_string()) {
+                        let (sender_alt, recipient_alt) = (info.source.sender_alt.as_ref().map(|j| j.to_string()), info.source.recipient_alt.as_ref().map(|j| j.to_string()));
+                        let pn = match lid::live_phone(&chat_jid, info.source.is_from_me, sender_alt.as_deref(), recipient_alt.as_deref()) {
+                            Some(pn) => Some(pn.to_string()),
+                            None => stored_phone(&ctx.client, lid_user).await,
+                        };
+                        if let Some(pn) = pn {
+                            let own = own_lid(&ctx.client);
+                            push_phones(&app, &owner, &account, lid::phone_titles([(lid_user, pn.as_str())], own.as_deref())).await;
+                        }
+                    }
+                }
                 if let Some(picked) = &picked {
                     save_media(&app, &ctx.client, &owner, &account, &body.id, picked).await;
                 }
@@ -452,6 +552,19 @@ async fn start_session(app: &Shared, owner: &str, account: &str) -> Result<(), S
                     let unread = if u.action.read.unwrap_or(true) { 0 } else { 1 };
                     let mark = json!({ "id": "read", "chat": chat_id_of(&u.jid.to_non_ad().to_string()), "outgoing": false, "text": "", "rename": true, "unread": unread });
                     post_ingest(&app, &owner, &account, &mark).await;
+                }
+            }
+        })
+        .on_event_for(&[EventKind::ContactNumberChanged], move |event, client| {
+            let (app, owner, account) = (a6.clone(), owner6.clone(), account6.clone());
+            async move {
+                if let Event::ContactNumberChanged(c) = &*event {
+                    // The new number goes to the chats under the old and the new LID.
+                    let Some(pn) = lid::pn_user(&c.new_jid.to_string()).map(str::to_string) else { return };
+                    let lids: Vec<String> = [c.old_lid.as_ref(), c.new_lid.as_ref()].into_iter().flatten().filter_map(|j| lid::lid_user(&j.to_string()).map(str::to_string)).collect();
+                    let own = own_lid(&client);
+                    let titles = lid::phone_titles(lids.iter().map(|l| (l.as_str(), pn.as_str())), own.as_deref());
+                    push_phones(&app, &owner, &account, titles).await;
                 }
             }
         })
@@ -526,6 +639,7 @@ async fn send(State(app): State<Shared>, Path((owner, account)): Path<(String, S
             return fail(StatusCode::BAD_GATEWAY, format!("send failed: {e}"));
         }
     };
+    push_sent_phone(&app, &owner, &account, &live.client, &jid);
     Ok(Json(json!({ "message_id": sent.message_id.to_string() })))
 }
 
@@ -721,10 +835,11 @@ async fn send_media(State(app): State<Shared>, Path((owner, account)): Path<(Str
         Err(e) if retryable_send_error(&e.to_string()) => {
             log::warn!("file send to {jid} failed, retrying: {e}");
             let _ = live.client.wait_for_session_ready(std::time::Duration::from_secs(40)).await;
-            live.client.send_message(jid, message).await.or_else(|e| fail(StatusCode::BAD_GATEWAY, format!("send failed: {e}")))?
+            live.client.send_message(jid.clone(), message).await.or_else(|e| fail(StatusCode::BAD_GATEWAY, format!("send failed: {e}")))?
         }
         Err(e) => return fail(StatusCode::BAD_GATEWAY, format!("send failed: {e}")),
     };
+    push_sent_phone(&app, &owner, &account, &live.client, &jid);
     let id = sent.message_id.to_string();
     log::info!("file sent: {kind}, {} bytes, upload {:.1}s, send {:.1}s", bytes.len(), uploaded.as_secs_f32(), (started.elapsed() - uploaded).as_secs_f32());
     // Keep our own copy so the sent file shows in the conversation like a received one.

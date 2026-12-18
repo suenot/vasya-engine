@@ -192,6 +192,32 @@ pub struct IngestMessage {
     /// With `rename`: a read mark instead of a title. 0 = the chat was read, n > 0 = marked unread.
     #[serde(default)]
     pub unread: Option<u32>,
+    /// With `rename`: phone numbers of chats keyed by a hidden id ("<lid>@lid" -> "+<digits>").
+    /// Each becomes the chat's title only while the chat has no name (see `is_placeholder_title`).
+    #[serde(default)]
+    pub phones: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// Most phone titles one push may carry.
+pub const MAX_PHONES_PER_PUSH: usize = 5000;
+
+/// A title made from a phone number: "+" and 5 to 15 digits.
+pub fn is_phone_title(title: &str) -> bool {
+    title.strip_prefix('+').is_some_and(|d| (5..=15).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A raw WhatsApp id such as "154628184350723@lid" or "79001112233:4@s.whatsapp.net".
+fn is_raw_jid(title: &str) -> bool {
+    let Some((user, server)) = title.split_once('@') else { return false };
+    let user = user.split_once(':').map_or(user, |(u, _)| u);
+    !user.is_empty() && user.bytes().all(|b| b.is_ascii_digit()) && matches!(server, "lid" | "hosted.lid" | "s.whatsapp.net" | "c.us")
+}
+
+/// A chat title that is no name: empty, the chat id itself, a raw WhatsApp id, or a phone title
+/// set earlier (a contact's number can change). Contact names and push names are real names.
+pub fn is_placeholder_title(title: &str, chat: &str) -> bool {
+    let t = title.trim();
+    t.is_empty() || t == chat || is_raw_jid(t) || is_phone_title(t)
 }
 
 /// Chat id used in our store: the phone number for direct chats, the full JID otherwise.

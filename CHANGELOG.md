@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.14.7] - 2026-12-18
+
+### Fixed
+- **WhatsApp chats keyed by a hidden id show the phone number.** WhatsApp often keeps a direct chat under the contact's LID (`<digits>@lid`) instead of the phone number, even when we started the chat by sending to that number, so the app could only show "Contact …1234". The sidecar now tells the server the number behind each such chat: right after a send to a number, on the first live message of a LID chat (the message states the other side's number, else the library's local LID-to-phone store knows it), from the pairs a history sync carries, when a contact changes number, and once per start for every pair in the local store. The server makes "+<digits>" the chat title only while the chat has no name (empty, a raw id or an earlier number); contact and push names are never replaced, and a name that arrives later wins. No extra WhatsApp requests. New ingest field `phones` (chat id to "+<digits>", with `rename`; at most 5000 per push), ignored by older sidecars. vasya-server 0.3.6, vasya-whatsapp-personal 0.6.4.
+
 ## [0.14.6] - 2026-12-18
 
 ### Added
