@@ -321,6 +321,10 @@ pub fn api_router(ctx: Arc<ServerContext>) -> Router {
             put(whatsapp::edit_message).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
+            "/whatsapp/accounts/{acc}/chats/{chat}/messages/delete",
+            post(whatsapp::delete_messages).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
             "/whatsapp/accounts/{acc}/import",
             post(whatsapp::import_export).layer(DefaultBodyLimit::max(whatsapp::IMPORT_BODY_LIMIT)),
         );

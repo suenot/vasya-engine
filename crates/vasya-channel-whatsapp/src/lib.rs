@@ -465,6 +465,54 @@ impl WhatsAppProvider {
         Ok(out)
     }
 
+    /// Delete messages of a personal account. Our own messages are revoked for everyone in the chat;
+    /// a message from someone else cannot be revoked by us, so it is only removed from this account's
+    /// history here (the phone keeps it). Returns how many messages are gone.
+    pub async fn personal_delete(&self, user: &str, account: &str, chat: &str, message_ids: &[String]) -> Result<usize, ProviderError> {
+        if message_ids.is_empty() || message_ids.len() > 100 {
+            return Err(invalid("provide between 1 and 100 message ids"));
+        }
+        let owner = owner_key(user);
+        let a = self.load(&owner, account)?;
+        if !matches!(a.kind, AccountKind::Personal) {
+            return Err(ProviderError::Unsupported("messages can only be deleted from a linked personal WhatsApp number".into()));
+        }
+        let to = bridge::jid_of(chat);
+        if to.len() > 128 || to.chars().any(char::is_control) {
+            return Err(invalid("invalid chat id"));
+        }
+        let stored = a.chats.get(chat).ok_or_else(|| ProviderError::NotFound("chat not found".into()))?;
+        let mut targets: Vec<(&str, bool)> = Vec::new();
+        for id in message_ids {
+            let m = stored.messages.iter().find(|m| &m.id == id).ok_or_else(|| ProviderError::NotFound("message not found".into()))?;
+            targets.push((m.id.as_str(), m.outgoing));
+        }
+        let mut done: Vec<String> = Vec::new();
+        let mut failure = None;
+        for (id, outgoing) in targets {
+            if outgoing {
+                if let Err(e) = self.bridge()?.revoke(&Self::session(&owner, account), &to, id).await {
+                    failure = Some(ProviderError::Other(e));
+                    break;
+                }
+            }
+            done.push(id.to_string());
+        }
+        // Forget what really went through, even when a later one failed.
+        if !done.is_empty() {
+            let _g = self.write_lock.lock().await;
+            let mut acct = self.load(&owner, account)?;
+            if let Some(c) = acct.chats.get_mut(chat) {
+                c.messages.retain(|m| !done.contains(&m.id));
+            }
+            self.store.save(&owner, account, &acct).map_err(|e| ProviderError::Other(e.to_string()))?;
+        }
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(done.len()),
+        }
+    }
+
     /// The profile picture of a chat or of a sender in one of this account's chats.
     pub async fn personal_avatar(&self, user: &str, account: &str, jid: &str) -> Result<(Vec<u8>, String), ProviderError> {
         let owner = owner_key(user);
@@ -975,6 +1023,7 @@ mod tests {
     struct FakeBridge {
         started: Mutex<Vec<String>>,
         removed: Mutex<Vec<String>>,
+        revoked: Mutex<Vec<String>>,
     }
     #[async_trait]
     impl PersonalBridge for FakeBridge {
@@ -991,6 +1040,14 @@ mod tests {
         }
         async fn remove(&self, s: &str) -> Result<(), String> {
             self.removed.lock().unwrap().push(s.into());
+            Ok(())
+        }
+        async fn revoke(&self, _: &str, to: &str, id: &str) -> Result<(), String> {
+            assert!(to.ends_with("@s.whatsapp.net"));
+            if id == "boom" {
+                return Err("revoke refused".into());
+            }
+            self.revoked.lock().unwrap().push(id.into());
             Ok(())
         }
     }
@@ -1074,6 +1131,21 @@ mod tests {
         assert!(matches!(p.personal_edit("u1", &imp.account_id, "79001112233", "x", "hi").await, Err(ProviderError::Unsupported(_))));
         assert!(matches!(p.personal_edit("u1", &a.account_id, "79001112233", "x", "  ").await, Err(ProviderError::InvalidInput(_))));
         assert!(matches!(p.personal_edit("u1", &a.account_id, "79001112233", "no-such-id", "hi").await, Err(ProviderError::NotFound(_))));
+        // Deletes: our own messages are revoked for everyone, others' are only dropped from the history here.
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let d = |id: &str, out: bool| IngestMessage { id: id.into(), chat: "4440123".into(), title: Some("Del".into()), sender: Some("Del".into()), outgoing: out, text: "x".into(), ts: 0, media: None, rename: false, sender_id: None, unread: None };
+        for (id, out) in [("DA", false), ("DB", true), ("boom", true), ("DC", true)] {
+            p.personal_ingest(&owner, &a.account_id, d(id, out)).await.unwrap();
+        }
+        let left = || async { p.history(&Caller::new("u1"), &AccountId(a.account_id.clone()), &ChatId("4440123".into()), page()).await.unwrap().into_iter().map(|m| m.id.0).collect::<Vec<_>>() };
+        assert!(matches!(p.personal_delete("u1", &imp.account_id, "4440123", &ids(&["DB"])).await, Err(ProviderError::Unsupported(_))));
+        assert!(matches!(p.personal_delete("u1", &a.account_id, "4440123", &[]).await, Err(ProviderError::InvalidInput(_))));
+        assert!(matches!(p.personal_delete("u1", &a.account_id, "4440123", &ids(&["no-such-id"])).await, Err(ProviderError::NotFound(_))));
+        assert_eq!(p.personal_delete("u1", &a.account_id, "4440123", &ids(&["DB", "DA"])).await.unwrap(), 2);
+        assert_eq!(*bridge.revoked.lock().unwrap(), vec!["DB".to_string()], "only the outgoing one goes to WhatsApp");
+        assert_eq!(left().await, ids(&["DC", "boom"]));
+        assert!(matches!(p.personal_delete("u1", &a.account_id, "4440123", &ids(&["DC", "boom"])).await, Err(ProviderError::Other(m)) if m.contains("revoke refused")));
+        assert_eq!(left().await, ids(&["boom"]), "what went through is gone, the refused one stays");
         // A two-person group names its only other member: stored names learn the id from the hint.
         let bob = IngestMessage { id: "B1".into(), chat: "777@g.us".into(), title: Some("Duo".into()), sender: Some("Bob".into()), outgoing: false, text: "hey".into(), ts: 0, media: None, rename: false, sender_id: None, unread: None };
         p.personal_ingest(&owner, &a.account_id, bob).await.unwrap();

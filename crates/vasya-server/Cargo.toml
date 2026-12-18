@@ -1,6 +1,6 @@
 [package]
 name = "vasya-server"
-version = "0.3.4"
+version = "0.3.5"
 description = "Telegram session host: axum REST API over vasya-core (library + standalone binary)"
 edition = "2021"
 
