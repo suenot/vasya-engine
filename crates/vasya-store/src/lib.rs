@@ -1292,14 +1292,30 @@ impl Store {
     }
 
     /// The cursor epoch of an account set: the store epoch plus a digest of
-    /// the sorted accounts, so a cursor is only valid for the set it was
-    /// issued for (an account added or removed resets the client).
-    pub fn cursor_epoch(&self, accounts: &[String]) -> String {
+    /// the sorted accounts and their last purge, so a cursor is only valid
+    /// for the set it was issued for (an account added or removed resets the
+    /// client) and a cursor issued before a member's purge resets, while a
+    /// read that started after the purge pages on.
+    pub fn cursor_epoch(&self, accounts: &[String]) -> Result<String> {
+        let conn = self.lock()?;
+        self.cursor_epoch_in(&conn, accounts)
+    }
+
+    fn cursor_epoch_in(&self, conn: &Connection, accounts: &[String]) -> Result<String> {
         let mut sorted: Vec<&str> = accounts.iter().map(String::as_str).collect();
         sorted.sort_unstable();
         sorted.dedup();
-        let digest = Sha256::digest(sorted.join("\n").as_bytes());
-        format!("{}.{}", self.epoch, hex(&digest[..6]))
+        let mut parts = Vec::with_capacity(sorted.len());
+        for account in sorted {
+            // A never purged account keeps the plain form, so cursors
+            // issued before purges were part of the epoch stay valid.
+            match meta_i64(conn, &purged_key(account))? {
+                0 => parts.push(account.to_string()),
+                purged => parts.push(format!("{account}#{purged}")),
+            }
+        }
+        let digest = Sha256::digest(parts.join("\n").as_bytes());
+        Ok(format!("{}.{}", self.epoch, hex(&digest[..6])))
     }
 
     // --- sync ------------------------------------------------------------------
@@ -1314,24 +1330,20 @@ impl Store {
         epoch: Option<&str>,
         limit: usize,
     ) -> Result<ChangesPage> {
-        let cursor_epoch = self.cursor_epoch(accounts);
         let conn = self.lock()?;
+        // A cursor from before an account's purge misses the purge (it
+        // emits no changes), even when the account was added back since:
+        // the purge is part of the epoch, so that cursor's epoch differs.
+        // Comparing `since` with the purge seq instead would also reset a
+        // read that started after the purge, on every page before it.
+        let cursor_epoch = self.cursor_epoch_in(&conn, accounts)?;
         let now = meta_i64(&conn, "seq")?;
         let floor = meta_i64(&conn, "floor")?;
-        // A cursor from before an account's purge misses the purge (it
-        // emits no changes), even when the account was added back since.
-        let mut purged_after = false;
-        if since > 0 {
-            for account in accounts {
-                purged_after |= meta_i64(&conn, &purged_key(account))? > since;
-            }
-        }
         let reset = since < 0
             || since > now
             || (since > 0 && since < floor)
             || (since > 0 && epoch.is_none())
-            || epoch.is_some_and(|e| e != cursor_epoch)
-            || purged_after;
+            || epoch.is_some_and(|e| e != cursor_epoch);
         if reset || accounts.is_empty() {
             return Ok(ChangesPage {
                 changes: Vec::new(),

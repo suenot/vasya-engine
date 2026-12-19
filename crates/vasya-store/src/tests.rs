@@ -129,9 +129,14 @@ fn reset_on_foreign_epoch_future_seq_or_below_floor() {
     assert!(r.reset_required);
     assert_eq!(r.seq, 4);
     assert!(
-        !s.changes_since(&accounts(), 3, Some(&s.cursor_epoch(&accounts())), 10)
-            .unwrap()
-            .reset_required
+        !s.changes_since(
+            &accounts(),
+            3,
+            Some(&s.cursor_epoch(&accounts()).unwrap()),
+            10
+        )
+        .unwrap()
+        .reset_required
     );
     // A fresh client (since 0) is never reset: it gets the live rows.
     let fresh = s.changes_since(&accounts(), 0, None, 10).unwrap();
@@ -539,7 +544,7 @@ fn a_chat_removed_and_listed_again_resets_its_history_for_old_cursors() {
     let removed_at = s.seq().unwrap();
     s.replace_chats(ACC, &[chat(1, "a", 1), chat(2, "b", 3)], F)
         .unwrap(); // back
-    let epoch = s.cursor_epoch(&accounts());
+    let epoch = s.cursor_epoch(&accounts()).unwrap();
     let page = s
         .changes_since(&accounts(), since, Some(&epoch), 50)
         .unwrap();
@@ -615,7 +620,10 @@ fn a_cursor_belongs_to_its_account_set() {
     );
     // Order does not matter.
     let rev = vec!["other".to_string(), ACC.to_string()];
-    assert_eq!(s.cursor_epoch(&both), s.cursor_epoch(&rev));
+    assert_eq!(
+        s.cursor_epoch(&both).unwrap(),
+        s.cursor_epoch(&rev).unwrap()
+    );
 }
 
 #[test]
@@ -763,6 +771,36 @@ fn resuming_without_an_epoch_resets() {
             .unwrap()
             .reset_required
     );
+}
+
+#[test]
+fn a_read_that_started_after_a_purge_pages_on_without_a_reset() {
+    // Rows written before another member's purge come first in a fresh
+    // read; its cursor stays below the purge seq for several pages.
+    let both = vec![ACC.to_string(), "other".to_string()];
+    let s = store();
+    s.replace_chats(ACC, &[chat(1, "a", 1), chat(2, "b", 2), chat(3, "c", 3)], F)
+        .unwrap();
+    s.replace_chats("other", &[chat(9, "z", 1)], F).unwrap();
+    s.purge_account("other").unwrap();
+    let fresh = s.seq().unwrap();
+    s.replace_chats("other", &[chat(10, "y", 1)], fresh)
+        .unwrap();
+    let mut since = 0;
+    let mut epoch: Option<String> = None;
+    let mut seen = Vec::new();
+    for _ in 0..10 {
+        let page = s.changes_since(&both, since, epoch.as_deref(), 2).unwrap();
+        assert!(!page.reset_required, "page after {since} asked for a reset");
+        seen.extend(page.changes.iter().map(|c| c.chat_id));
+        since = page.seq;
+        epoch = Some(page.epoch);
+        if !page.has_more {
+            break;
+        }
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, vec![1, 2, 3, 10]);
 }
 
 #[test]

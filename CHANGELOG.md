@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-19
+
+### Fixed
+- **A client that starts syncing after an account was logged out gets the whole chat list again.** The change feed reset any cursor below the seq of a member account's purge, so a fresh read (cursor 0) that still had older rows to page through was told to start over on its second page, forever: the app never got past the first 500 chats, and chats beyond them (found by name in search) did not open or show in the list. The purge seq of each account is now part of the cursor epoch, so a cursor issued before the purge still resets (its epoch differs) and a read that began after it pages on. Clients with a cursor from before the upgrade reset once. vasya-server 0.4.1.
+
 ## [0.15.0] - 2026-12-19
 
 ### Added
