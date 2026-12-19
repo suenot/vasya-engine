@@ -115,6 +115,10 @@ pub struct Chat {
     pub id: ChatId,
     pub title: String,
     pub username: Option<String>,
+    /// The contact's number ("+<digits>") when the chat id does not carry it, such as a WhatsApp
+    /// chat keyed by a hidden `<digits>@lid` id. Absent when unknown or when the id is the number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {

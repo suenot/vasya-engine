@@ -234,6 +234,7 @@ impl ChannelProvider for EmailProvider {
                     id: ChatId(id.clone()),
                     title: name.filter(|s| !s.is_empty()).unwrap_or_else(|| id.clone()),
                     username: None,
+                    phone: None,
                 });
             }
         }

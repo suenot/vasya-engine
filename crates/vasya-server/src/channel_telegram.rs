@@ -53,6 +53,7 @@ fn to_chat(c: dto::Chat) -> Chat {
         id: ChatId(c.id.to_string()),
         title: c.title,
         username: c.username,
+        phone: None,
     }
 }
 
