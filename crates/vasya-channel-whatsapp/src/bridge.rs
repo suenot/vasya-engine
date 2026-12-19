@@ -196,7 +196,8 @@ pub struct IngestMessage {
     #[serde(default)]
     pub unread: Option<u32>,
     /// With `rename`: phone numbers of chats keyed by a hidden id ("<lid>@lid" -> "+<digits>").
-    /// Each becomes the chat's title only while the chat has no name (see `is_placeholder_title`).
+    /// Each is kept as the chat's `phone`, and becomes its title only while the chat has no name
+    /// (see `is_placeholder_title`).
     #[serde(default)]
     pub phones: Option<std::collections::BTreeMap<String, String>>,
 }

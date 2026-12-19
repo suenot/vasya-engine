@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-19
+
+### Added
+- **The chat list returns the number of a WhatsApp chat keyed by a hidden id, also when the contact has a name.** Since 0.14.7 the sidecar reports the number behind each `<digits>@lid` chat, but the server only used it as the title while the chat had no name, so a contact with a saved or push name lost it: the app could not show the number or match the chat by phone. The server now keeps the last reported number on the chat whatever its title and returns it as `phone` ("+<digits>") in `GET /providers/{id}/accounts/{acc}/chats`. Titles work as before. The field is left out when unknown; older clients ignore it. The numbers fill in on the next sidecar start (it pushes every pair it knows) or with the chat's next message. vasya-server 0.5.0, vasya-channel 0.3.0 (`Chat.phone`).
+
 ## [0.15.1] - 2026-12-19
 
 ### Fixed

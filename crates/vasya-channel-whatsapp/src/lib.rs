@@ -614,6 +614,10 @@ impl WhatsAppProvider {
                 continue;
             }
             if let Some(chat) = acct.chats.get_mut(chat_id) {
+                if chat.phone.as_deref() != Some(title.as_str()) {
+                    chat.phone = Some(title.clone());
+                    changed += 1;
+                }
                 if chat.title != *title && bridge::is_placeholder_title(&chat.title, chat_id) {
                     chat.title = title.clone();
                     changed += 1;
@@ -849,6 +853,7 @@ impl ChannelProvider for WhatsAppProvider {
                 id: ChatId(k.clone()),
                 title: if c.title.is_empty() { k.clone() } else { c.title.clone() },
                 username: None,
+                phone: c.phone.clone(),
             })
             .collect())
     }
@@ -1113,6 +1118,14 @@ mod tests {
         assert_eq!(t["100000000000001@lid"], "+15550000001");
         assert_eq!(t["100000000000002@lid"], "Ann", "a push name is never overwritten");
         assert_eq!(t["100000000000003@lid"], "+15550000003");
+        // The number is kept for a named chat too, and the list returns it.
+        let numbers = || async {
+            let c = p.list_chats(&Caller::new("u1"), &AccountId(a.account_id.clone()), page()).await.unwrap();
+            c.into_iter().map(|c| (c.id.0, c.phone)).collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let n = numbers().await;
+        assert_eq!(n["100000000000002@lid"].as_deref(), Some("+15550000002"), "a named chat keeps its number");
+        assert_eq!(n["100000000000001@lid"].as_deref(), Some("+15550000001"));
         // A changed number replaces the earlier phone title; a bad title is ignored.
         p.personal_ingest(&owner, &a.account_id, phones(&[("100000000000001@lid", "+15550000011"), ("100000000000003@lid", "+1 555")])).await.unwrap();
         let t = titles().await;
@@ -1122,6 +1135,7 @@ mod tests {
         p.personal_ingest(&owner, &a.account_id, msg("L4", "100000000000001@lid", Some("Bob"))).await.unwrap();
         p.personal_ingest(&owner, &a.account_id, phones(&[("100000000000001@lid", "+15550000001")])).await.unwrap();
         assert_eq!(titles().await["100000000000001@lid"], "Bob");
+        assert_eq!(numbers().await["100000000000001@lid"].as_deref(), Some("+15550000001"), "the number follows the latest push");
         // Too many in one push is refused.
         let many: Vec<(String, String)> = (0..=bridge::MAX_PHONES_PER_PUSH).map(|i| (format!("{i}@lid"), "+15550000001".to_string())).collect();
         let refs: Vec<(&str, &str)> = many.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();

@@ -72,6 +72,10 @@ pub struct StoredChat {
     /// here or on the phone, or when we answer.
     #[serde(default)]
     pub unread: u32,
+    /// The number behind a chat keyed by a hidden id ("+<digits>"), as the sidecar last reported it.
+    /// Kept whatever the title is: a named contact still has a number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WaAccount {
