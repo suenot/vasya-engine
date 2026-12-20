@@ -23,6 +23,9 @@ use crate::rate_limit::RateLimiter;
 pub struct ServerContext {
     pub manager: Arc<TelegramClientManager>,
     pub providers: Arc<vasya_channel::ProviderRegistry>,
+    /// Concrete Discord provider (bot accounts, needs-reply list); also registered in `providers`.
+    #[cfg(feature = "discord")]
+    pub discord: Option<Arc<vasya_channel_discord::DiscordProvider>>,
     /// Concrete email provider (account management); also registered in `providers`.
     #[cfg(feature = "email")]
     pub email: Option<Arc<vasya_channel_email::EmailProvider>>,

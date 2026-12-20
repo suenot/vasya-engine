@@ -681,4 +681,32 @@ mod tests {
         // Already running: nothing is started twice.
         assert_eq!(gw.0.lock().unwrap().len(), 2);
     }
+
+    /// Talks to the real Discord with a made-up token: checks TLS, the REST error path and that the
+    /// gateway reports "closed 4004" (authentication failed). Needs network:
+    /// `cargo test -p vasya-channel-discord -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_smoke_invalid_token_is_rejected_over_real_tls() {
+        let fake = "MTAwMDAwMDAwMDAwMDAwMDAw.AAAAAA.invalidinvalidinvalidinvalidinvalid";
+        let err = api::TwilightApi::new().me(fake).await.unwrap_err();
+        assert!(err.contains("rejected"), "{err}");
+        let status = Arc::new(Mutex::new(String::new()));
+        let seen = status.clone();
+        let sink: Sink = Arc::new(move |e| {
+            if let GatewayEvent::Status(s) = e {
+                *seen.lock().unwrap() = s;
+            }
+        });
+        let handle = gateway::TwilightGateway.start(fake.to_string(), sink);
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if status.lock().unwrap().starts_with("closed") || status.lock().unwrap().as_str() == "stopped" {
+                break;
+            }
+        }
+        handle.abort();
+        let s = status.lock().unwrap().clone();
+        assert!(s == "closed 4004" || s == "stopped", "unexpected gateway status: {s}");
+    }
 }

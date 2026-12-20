@@ -38,6 +38,8 @@ pub(crate) fn required_scope(method: &Method, segments: &[&str]) -> Option<&'sta
         // Provider discovery and the caller's accounts on a provider.
         ["providers"] | ["providers", _, "accounts"] => Some("accounts:read"),
         ["providers", _, "accounts", _, "chats"] => Some("chats:read"),
+        // Messages that still wait for an answer (Discord).
+        ["providers", _, "accounts", _, "inbox"] => Some("messages:read"),
         ["providers", _, "accounts", _, "chats", _, "messages"] => Some(if get {
             "messages:read"
         } else {
@@ -141,9 +143,12 @@ pub async fn agent_policy(
     // Credential management (per-user api_id/api_hash) is human-session-only;
     // agents log in with the resolved credentials but cannot change them.
     // (Note: /telegram/login/* stays agent-allowed via the scope map below.)
-    if segments.as_slice() == ["telegram", "credentials"] || matches!(segments.first(), Some(&"email") | Some(&"whatsapp")) {
+    if segments.as_slice() == ["telegram", "credentials"] || matches!(
+            segments.first(),
+            Some(&"email") | Some(&"whatsapp") | Some(&"discord")
+        ) {
         return Err(ApiError::Forbidden(
-            "Agent keys cannot manage email, WhatsApp or Telegram credentials".into(),
+            "Agent keys cannot manage email, WhatsApp, Discord or Telegram credentials".into(),
         ));
     }
 
