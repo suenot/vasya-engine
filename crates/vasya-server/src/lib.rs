@@ -18,6 +18,8 @@ pub mod auth;
 pub mod channel_telegram;
 pub mod context;
 pub mod dto;
+#[cfg(feature = "discord")]
+pub mod discord;
 #[cfg(feature = "email")]
 pub mod email;
 pub mod error;
@@ -63,6 +65,12 @@ pub struct ServerOptions {
     pub events_capacity: usize,
     /// Serve the GraphQL playground page (dev only).
     pub graphql_playground: bool,
+    /// Discord REST override (tests); `None` uses the real API.
+    #[cfg(feature = "discord")]
+    pub discord_api: Option<Arc<dyn vasya_channel_discord::api::DiscordApi>>,
+    /// Discord gateway override (tests); `None` connects to Discord.
+    #[cfg(feature = "discord")]
+    pub discord_gateway: Option<Arc<dyn vasya_channel_discord::gateway::Gateway>>,
     /// Mail transport override (tests); `None` uses real IMAP/SMTP over TLS.
     #[cfg(feature = "email")]
     pub mail_backend: Option<Arc<dyn vasya_channel_email::MailBackend>>,
@@ -95,6 +103,10 @@ impl ServerOptions {
             idempotency_ttl: std::time::Duration::from_secs(24 * 60 * 60),
             events_capacity: 1024,
             graphql_playground: false,
+            #[cfg(feature = "discord")]
+            discord_api: None,
+            #[cfg(feature = "discord")]
+            discord_gateway: None,
             #[cfg(feature = "email")]
             mail_backend: None,
             #[cfg(feature = "whatsapp")]
@@ -144,6 +156,41 @@ pub fn build_context(
     };
 
     let events = Arc::new(BroadcastEventSink::new(options.events_capacity));
+
+    #[cfg(feature = "discord")]
+    let discord = {
+        let api = options
+            .discord_api
+            .clone()
+            .unwrap_or_else(|| Arc::new(vasya_channel_discord::api::TwilightApi::new()));
+        let gateway = options
+            .discord_gateway
+            .clone()
+            .unwrap_or_else(|| Arc::new(vasya_channel_discord::gateway::TwilightGateway));
+        let store = discord::EncryptedStore::new(
+            options.data_dir.join("discord"),
+            manager.master_key_provider(),
+        );
+        let provider = Arc::new(vasya_channel_discord::DiscordProvider::new(
+            api,
+            Arc::new(store),
+            gateway,
+        ));
+        let bus = events.clone();
+        provider.set_notifier(Arc::new(move |e: vasya_channel::ChannelEvent| {
+            use vasya_core::events::EventSink;
+            bus.emit(
+                "discord:new-message",
+                serde_json::json!({
+                    "provider": "discord",
+                    "accountId": e.account_id.0,
+                    "chatId": e.chat_id.map(|c| c.0),
+                    "message": e.payload,
+                }),
+            );
+        }));
+        provider
+    };
 
     // The chat/message cache shares the master key with the other stores.
     // Without the key the server still runs, just without cache and sync.
@@ -222,6 +269,8 @@ pub fn build_context(
                 Arc::new(channel_telegram::TelegramProvider::new(weak.clone())),
                 true,
             );
+            #[cfg(feature = "discord")]
+            registry.register(discord.clone(), true);
             #[cfg(feature = "email")]
             registry.register(email.clone(), true);
             #[cfg(feature = "whatsapp")]
@@ -233,6 +282,8 @@ pub fn build_context(
             }
             registry
         },
+        #[cfg(feature = "discord")]
+        discord: Some(discord),
         #[cfg(feature = "email")]
         email: Some(email),
         #[cfg(feature = "whatsapp")]
@@ -1856,6 +1907,301 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(body_json(res).await["configured"], true);
+    }
+
+    #[cfg(feature = "discord")]
+    mod discord_tests {
+        use super::*;
+        use async_trait::async_trait;
+        use std::sync::Mutex;
+        use vasya_channel_discord::api::{BotInfo, ChannelInfo, DiscordApi};
+        use vasya_channel_discord::gateway::{Gateway, GatewayEvent, Sink};
+        use vasya_channel_discord::inbox::Msg;
+
+        fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+            let mut out = vec![];
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    out.extend(walk(&p));
+                } else {
+                    out.push(p);
+                }
+            }
+            out
+        }
+
+        fn msg(id: u64, channel: u64, author: u64, text: &str) -> Msg {
+            Msg {
+                id,
+                channel,
+                guild: Some(9),
+                author_id: author,
+                author: format!("user{author}"),
+                bot: author == 77,
+                text: text.into(),
+                ts: 1_700_000_000 + id as i64,
+                mentions: vec![],
+                reply_to_author: None,
+                has_media: false,
+            }
+        }
+
+        #[derive(Default)]
+        struct FakeApi {
+            posted: Mutex<Vec<(u64, String)>>,
+        }
+        #[async_trait]
+        impl DiscordApi for FakeApi {
+            async fn me(&self, token: &str) -> Result<BotInfo, String> {
+                if token == "bot-secret-token" {
+                    Ok(BotInfo { id: 77, name: "newsbot".into() })
+                } else {
+                    Err("Discord rejected the token".into())
+                }
+            }
+            async fn channels(&self, _: &str) -> Result<Vec<ChannelInfo>, String> {
+                Ok(vec![ChannelInfo { id: 500, guild_id: 9, guild_name: "Home".into(), name: "news".into() }])
+            }
+            async fn messages(&self, _: &str, channel: u64, _: Option<u64>, _: u16) -> Result<Vec<Msg>, String> {
+                Ok(vec![msg(10, channel, 5, "hi")])
+            }
+            async fn post(&self, _: &str, channel: u64, text: &str, _: Option<u64>) -> Result<Msg, String> {
+                self.posted.lock().unwrap().push((channel, text.to_string()));
+                Ok(msg(900, channel, 77, text))
+            }
+        }
+
+        #[derive(Default)]
+        struct Manual(Mutex<Vec<Sink>>);
+        impl Gateway for Manual {
+            fn start(&self, _: String, sink: Sink) -> tokio::task::AbortHandle {
+                self.0.lock().unwrap().push(sink);
+                tokio::spawn(std::future::pending::<()>()).abort_handle()
+            }
+        }
+
+        fn app() -> (tempfile::TempDir, axum::Router, Arc<FakeApi>, Arc<Manual>, Arc<ServerContext>) {
+            let dir = tempfile::tempdir().unwrap();
+            let manager = Arc::new(TelegramClientManager::with_key_provider(
+                dir.path().join("sessions"),
+                1,
+                "hash".into(),
+                Arc::new(vasya_core::telegram::master_key::FileKeyProvider::new(
+                    dir.path().join("master.key"),
+                )),
+            ));
+            let mut options = ServerOptions::new(
+                AuthMode::EmbeddedLocal { token: "tok".into() },
+                dir.path().join("data"),
+            );
+            let api = Arc::new(FakeApi::default());
+            let gw = Arc::new(Manual::default());
+            options.discord_api = Some(api.clone());
+            options.discord_gateway = Some(gw.clone());
+            let ctx = build_context(manager, options).unwrap();
+            (dir, build_router(ctx.clone()), api, gw, ctx)
+        }
+
+        fn req(method: &str, path: &str, body: Option<serde_json::Value>) -> Request<Body> {
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("Authorization", "Bearer tok")
+                .header("content-type", "application/json")
+                .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+                .unwrap()
+        }
+
+        async fn add(app: &axum::Router) -> String {
+            let res = app
+                .clone()
+                .oneshot(req("POST", "/api/v1/discord/accounts", Some(serde_json::json!({ "token": "bot-secret-token" }))))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let added = body_json(res).await;
+            assert_eq!(added["bot_name"], "newsbot");
+            assert!(!added.to_string().contains("bot-secret-token"));
+            added["account_id"].as_str().unwrap().to_string()
+        }
+
+        #[tokio::test]
+        async fn bot_lifecycle_chats_send_and_token_encrypted_at_rest() {
+            let (dir, app, api, _, _) = app();
+            let res = app
+                .clone()
+                .oneshot(req("POST", "/api/v1/discord/accounts", Some(serde_json::json!({ "token": "wrong" }))))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "a rejected token is refused");
+            let id = add(&app).await;
+
+            let res = app.clone().oneshot(req("GET", "/api/v1/discord/accounts", None)).await.unwrap();
+            let listed = body_json(res).await;
+            assert_eq!(listed.as_array().unwrap().len(), 1);
+            assert!(!listed.to_string().contains("bot-secret-token"));
+
+            let mut found = 0;
+            for entry in walk(&dir.path().join("data/discord")) {
+                let bytes = std::fs::read(&entry).unwrap();
+                assert!(!String::from_utf8_lossy(&bytes).contains("bot-secret-token"));
+                found += 1;
+            }
+            assert_eq!(found, 2, "the account file and the sealed user list");
+
+            let base = format!("/api/v1/providers/discord/accounts/{id}");
+            let res = app.clone().oneshot(req("GET", &format!("{base}/chats"), None)).await.unwrap();
+            let chats = body_json(res).await;
+            assert_eq!(chats[0]["title"], "Home · #news");
+            let res = app
+                .clone()
+                .oneshot(req("GET", &format!("{base}/chats/500/messages"), None))
+                .await
+                .unwrap();
+            assert_eq!(body_json(res).await[0]["id"], "10");
+            let res = app
+                .clone()
+                .oneshot(req("POST", &format!("{base}/chats/500/messages"), Some(serde_json::json!({ "text": "News!" }))))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(api.posted.lock().unwrap()[0], (500, "News!".to_string()));
+
+            let res = app.clone().oneshot(req("DELETE", &format!("/api/v1/discord/accounts/{id}"), None)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let res = app.clone().oneshot(req("DELETE", &format!("/api/v1/discord/accounts/{id}"), None)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        }
+
+        #[tokio::test]
+        async fn live_messages_reach_the_inbox_and_the_event_bus() {
+            let (_dir, app, _, gw, ctx) = app();
+            let id = add(&app).await;
+            let mut events = ctx.events.subscribe();
+            let sink = gw.0.lock().unwrap()[0].clone();
+            let mut m = msg(100, 500, 5, "@newsbot when?");
+            m.mentions = vec![77];
+            sink(GatewayEvent::Message(m));
+            let ev = events.recv().await.unwrap();
+            assert_eq!(ev.name, "discord:new-message");
+            assert_eq!(ev.payload["provider"], "discord");
+            assert_eq!(ev.payload["chatId"], "500");
+
+            let path = format!("/api/v1/providers/discord/accounts/{id}/inbox");
+            let res = app.clone().oneshot(req("GET", &path, None)).await.unwrap();
+            let inbox = body_json(res).await;
+            assert_eq!(inbox[0]["reason"], "mention");
+            assert_eq!(inbox[0]["message_id"], "100");
+
+            let res = app
+                .clone()
+                .oneshot(req("PUT", &format!("/api/v1/discord/accounts/{id}/watch"), Some(serde_json::json!({ "channels": ["501"] }))))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(body_json(res).await["watch"][0], "501");
+        }
+
+        async fn agent_secret(app: &axum::Router, scopes: &[&str]) -> String {
+            let body = serde_json::json!({ "name": "bot", "scopes": scopes });
+            let res = app.clone().oneshot(req("POST", "/api/v1/agent-keys", Some(body))).await.unwrap();
+            body_json(res).await["secret"].as_str().unwrap().to_string()
+        }
+
+        #[tokio::test]
+        async fn agent_keys_cannot_manage_bots_but_can_read_the_inbox_and_post_with_scopes() {
+            let (_dir, app, api, _, _) = app();
+            let id = add(&app).await;
+            let secret = agent_secret(&app, &["messages:read", "messages:send"]).await;
+            let as_agent = |m: &str, p: &str, b: Option<serde_json::Value>| {
+                let mut r = req(m, p, b);
+                r.headers_mut().insert("Authorization", format!("Bearer {secret}").parse().unwrap());
+                r
+            };
+            for (m, p, b) in [
+                ("GET", "/api/v1/discord/accounts".to_string(), None),
+                ("POST", "/api/v1/discord/accounts".to_string(), Some(serde_json::json!({ "token": "bot-secret-token" }))),
+                ("DELETE", format!("/api/v1/discord/accounts/{id}"), None),
+                ("PUT", format!("/api/v1/discord/accounts/{id}/watch"), Some(serde_json::json!({ "channels": [] }))),
+            ] {
+                let res = app.clone().oneshot(as_agent(m, &p, b)).await.unwrap();
+                assert_eq!(res.status(), StatusCode::FORBIDDEN, "{m} {p}");
+            }
+            let res = app
+                .clone()
+                .oneshot(as_agent("GET", &format!("/api/v1/providers/discord/accounts/{id}/inbox"), None))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let res = app
+                .clone()
+                .oneshot(as_agent(
+                    "POST",
+                    &format!("/api/v1/providers/discord/accounts/{id}/chats/500/messages"),
+                    Some(serde_json::json!({ "text": "Release 1.0 is out" })),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(api.posted.lock().unwrap().len(), 1);
+
+            // Without the read scope the inbox is closed.
+            let weak = agent_secret(&app, &["chats:read"]).await;
+            let mut r = req("GET", &format!("/api/v1/providers/discord/accounts/{id}/inbox"), None);
+            r.headers_mut().insert("Authorization", format!("Bearer {weak}").parse().unwrap());
+            assert_eq!(app.clone().oneshot(r).await.unwrap().status(), StatusCode::FORBIDDEN);
+        }
+
+        #[tokio::test]
+        async fn disabled_discord_provider_answers_404_and_keeps_accounts() {
+            let (_dir, app, _, _, _) = app();
+            let id = add(&app).await;
+            let res = app.clone().oneshot(req("POST", "/api/v1/providers/discord/disable", None)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            for (m, p) in [
+                ("GET", "/api/v1/discord/accounts".to_string()),
+                ("GET", format!("/api/v1/providers/discord/accounts/{id}/inbox")),
+                ("GET", format!("/api/v1/providers/discord/accounts/{id}/chats")),
+            ] {
+                let res = app.clone().oneshot(req(m, &p, None)).await.unwrap();
+                assert_eq!(res.status(), StatusCode::NOT_FOUND, "{m} {p}");
+            }
+            app.clone().oneshot(req("POST", "/api/v1/providers/discord/enable", None)).await.unwrap();
+            let res = app.clone().oneshot(req("GET", "/api/v1/discord/accounts", None)).await.unwrap();
+            assert_eq!(body_json(res).await.as_array().unwrap().len(), 1);
+        }
+
+        #[test]
+        fn encrypted_store_isolates_users_lists_them_and_binds_ciphertext_to_owner() {
+            use vasya_channel_discord::{ConfigStore, DiscordConfig};
+            let dir = tempfile::tempdir().unwrap();
+            let keys = Arc::new(vasya_core::telegram::master_key::FileKeyProvider::new(
+                dir.path().join("master.key"),
+            ));
+            let store = crate::discord::EncryptedStore::new(dir.path().join("discord"), keys);
+            let cfg = DiscordConfig { token: "tok".into(), bot_id: 1, bot_name: "b".into(), watch: vec![] };
+            let id = uuid::Uuid::new_v4().to_string();
+            store.save("alice", &id, &cfg).unwrap();
+            store.save("alice", &uuid::Uuid::new_v4().to_string(), &cfg).unwrap();
+            store.save("bob", &uuid::Uuid::new_v4().to_string(), &cfg).unwrap();
+            assert_eq!(store.users().unwrap(), vec!["alice".to_string(), "bob".to_string()]);
+            assert_eq!(store.list("alice").unwrap().len(), 2);
+            assert!(store.load("alice", &id).unwrap().is_some());
+            assert!(store.load("bob", &id).unwrap().is_none());
+            assert!(store.load("alice", "../../etc/passwd").is_err());
+            // Alice's file copied into another user's directory does not decrypt.
+            let src = store.list("alice").unwrap();
+            assert!(!src.is_empty());
+            let alice_file = walk(&dir.path().join("discord"))
+                .into_iter()
+                .find(|p| p.file_name().unwrap().to_string_lossy() == format!("{id}.enc"))
+                .unwrap();
+            let bob_dir = dir.path().join("discord/bobdir");
+            std::fs::create_dir_all(&bob_dir).unwrap();
+            std::fs::copy(&alice_file, bob_dir.join(format!("{id}.enc"))).unwrap();
+            assert!(!store.delete("bob", &id).unwrap());
+        }
     }
 
     #[cfg(feature = "email")]

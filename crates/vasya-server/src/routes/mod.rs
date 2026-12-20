@@ -20,6 +20,8 @@ pub mod accounts;
 pub mod agent_keys;
 pub mod calls;
 pub mod chats;
+#[cfg(feature = "discord")]
+pub mod discord;
 #[cfg(feature = "email")]
 pub mod email;
 pub mod events;
@@ -287,6 +289,21 @@ pub fn api_router(ctx: Arc<ServerContext>) -> Router {
         // the local/remote toggle is desktop-only; see routes/storage_mode.rs).
         .route("/storage-mode", get(storage_mode::get_storage_mode))
         .route("/storage-mode", put(storage_mode::set_storage_mode));
+
+    #[cfg(feature = "discord")]
+    let protected = protected
+        .route(
+            "/discord/accounts",
+            get(discord::list_accounts)
+                .post(discord::add_account)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route("/discord/accounts/{acc}", delete(discord::delete_account))
+        .route(
+            "/discord/accounts/{acc}/watch",
+            put(discord::set_watch).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route("/providers/discord/accounts/{acc}/inbox", get(discord::inbox));
 
     #[cfg(feature = "email")]
     let protected = protected

@@ -129,6 +129,11 @@ async fn main() -> Result<()> {
     if let Some(w) = &ctx.whatsapp {
         w.start_personal_sessions().await;
     }
+    // Open the gateway of every stored Discord bot, so unanswered messages are tracked
+    // without a client being open.
+    if let Some(d) = &ctx.discord {
+        d.start_all();
+    }
 
     let mut app = build_router(ctx.clone());
     if let Ok(origin) = std::env::var("VASYA_CORS_ORIGIN") {

@@ -28,6 +28,12 @@ pub async fn openapi_json() -> Json<serde_json::Value> {
         "/api/v1/providers/{id}/accounts": { "get": op("List the caller's accounts on an enabled provider", "providers") },
         "/api/v1/providers/{id}/accounts/{acc}/chats": { "get": op("List chats for a provider account; limit and offset are optional", "providers") },
         "/api/v1/providers/{id}/accounts/{acc}/chats/{chat}/messages": { "get": op("Read chat history", "providers"), "post": op("Send a text message", "providers") },
+        "/api/v1/discord/accounts": {
+            "get": op("List the caller's Discord bot accounts; never includes the token (human session only)", "discord"),
+            "post": op("Add a Discord bot account by bot token: verified against Discord, stored encrypted per user, gateway opened (human session only)", "discord") },
+        "/api/v1/discord/accounts/{acc}": { "delete": op("Remove the caller's Discord bot account (human session only)", "discord") },
+        "/api/v1/discord/accounts/{acc}/watch": { "put": op("Set the channels where an unanswered question counts as needing a reply: {\"channels\": [channel ids]} (human session only)", "discord") },
+        "/api/v1/providers/discord/accounts/{acc}/inbox": { "get": op("Messages that still wait for an answer from the bot (DM, mention, reply to the bot, unanswered question in a watched channel), newest first; limit is optional", "discord") },
         "/api/v1/email/accounts": {
             "get": op("List the caller's email accounts; never includes the password (human session only)", "email"),
             "post": op("Add an email account: verifies IMAP and SMTP over TLS, stores the config encrypted per user (human session only)", "email") },

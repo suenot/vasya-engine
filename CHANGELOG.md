@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-20
+
+### Added
+- **Discord bot accounts.** New provider `discord` (crate `vasya-channel-discord`, built on the maintained `twilight` libraries, no hand-written client). Add a bot by its token at `POST /api/v1/discord/accounts` (human session only; the token is checked against Discord and stored encrypted per user, never returned). Server text channels are chats (`<server> · #<channel>`), DMs to the bot appear as they arrive, history and send use the generic `/providers/discord/...` routes, and live messages come on `/events` as `discord:new-message`. One gateway connection per bot runs from server start, so tracking works with no client open. The bot needs **Message Content Intent** switched on in the developer portal; the account shows `gateway: "closed 4014"` when it is off.
+- **A list of messages that wait for an answer.** `GET /api/v1/providers/discord/accounts/{acc}/inbox` returns, newest first, DMs to the bot, mentions, replies to its messages and unanswered questions in channels chosen with `PUT /api/v1/discord/accounts/{acc}/watch`, until the bot writes in that channel. Agent keys can read it with `messages:read`; they publish through the generic send route with `messages:send` and still cannot add, list or remove bot accounts. The list lives in memory and starts empty after a restart.
+- Cargo feature `discord` (on by default). vasya-server 0.6.0, vasya-channel-discord 0.17.0.
+
 ## [0.16.0] - 2026-12-19
 
 ### Added
