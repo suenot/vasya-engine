@@ -20,7 +20,7 @@ use vasya_core::telegram::updates::{
 use vasya_store::{ChangesPage, ChatRow, MessageRow, Store};
 
 use crate::context::ServerContext;
-use crate::dto::{Chat, MediaInfo, Message};
+use crate::dto::{buttons_dto, Chat, MediaInfo, Message};
 use crate::error::ApiError;
 
 /// Live events the writer persists; everything else passes straight through.
@@ -330,6 +330,7 @@ fn message_from_event(ev: &NewMessageEvent) -> Message {
                 })
                 .collect()
         }),
+        buttons: buttons_dto(ev.buttons.clone()),
     }
 }
 
@@ -372,12 +373,15 @@ fn apply_event(store: &Store, event: &str, payload: Value) -> anyhow::Result<Vec
                 .filter(|t| !t.is_empty())
                 .map_or(Value::Null, Value::String);
             let preview = preview_text(text.as_str().unwrap_or(""));
+            let buttons = serde_json::to_value(buttons_dto(ev.buttons))?;
             let id = i64::from(ev.id);
             store.patch_message(&ev.account_id, ev.chat_id, id, |data| {
-                if !data.is_object() || data["text"] == text {
+                // A bot often changes only the buttons under its message.
+                if !data.is_object() || (data["text"] == text && data["buttons"] == buttons) {
                     return false;
                 }
                 data["text"] = text;
+                data["buttons"] = buttons;
                 true
             })?;
             // The edited message may be the chat preview.
@@ -805,6 +809,22 @@ mod tests {
         .unwrap();
         let page = store.cached_page("acc", 42, None, 50).unwrap().unwrap();
         assert_eq!(page[0]["text"], "b");
+
+        // The same text with new buttons, then without them.
+        for buttons in [
+            json!([[{"text": "Publish", "kind": "callback"}]]),
+            Value::Null,
+        ] {
+            apply_event(
+                &store,
+                "telegram:message-edited",
+                json!({"id": 9, "chatId": 42, "newText": "b", "editDate": 96, "accountId": "acc",
+                    "buttons": buttons}),
+            )
+            .unwrap();
+            let page = store.cached_page("acc", 42, None, 50).unwrap().unwrap();
+            assert_eq!(page[0]["buttons"], buttons);
+        }
 
         // A user/basic-group deletion carries no chat id.
         apply_event(

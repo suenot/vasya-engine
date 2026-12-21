@@ -194,6 +194,9 @@ pub async fn openapi_json() -> Json<serde_json::Value> {
             "post": op("Pin a message (204; scope messages:edit)", "messages"),
             "delete": op("Unpin a message (204; scope messages:edit)", "messages")
         },
+        "/api/v1/accounts/{acc}/chats/{chat_id}/messages/{message_id}/press": { "post": { "summary": "Press an inline button of a bot's message, by {text} or by {row, column} from 0 (scope messages:send). Returns {answered, message?, alert, url?}; answered is false when the bot got the press but did not confirm it in time", "tags": ["messages"],
+            "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "properties": { "text": { "type": "string" }, "row": { "type": "integer", "minimum": 0 }, "column": { "type": "integer", "minimum": 0 } } } } } },
+            "responses": { "200": { "description": "{answered, message?, alert, url?}" }, "404": { "description": "No such message or button" } } } },
         "/api/v1/translation/settings": {
             "get": op("Human session only. Translation settings {base_url, model, api_key_set}; credentials are never returned", "translation"),
             "put": { "summary": "Human session only. Save encrypted per-user provider settings. Omit api_key to preserve; empty string clears",

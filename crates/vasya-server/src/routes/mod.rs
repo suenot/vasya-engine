@@ -196,6 +196,10 @@ pub fn api_router(ctx: Arc<ServerContext>) -> Router {
             post(messages::pin_message).delete(messages::unpin_message),
         )
         .route(
+            "/accounts/{acc}/chats/{chat_id}/messages/{message_id}/press",
+            post(messages::press_button).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
             "/accounts/{acc}/messages/forward",
             post(messages::forward_messages),
         )

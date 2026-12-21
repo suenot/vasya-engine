@@ -68,6 +68,56 @@ pub struct Message {
     pub is_outgoing: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media: Option<Vec<MediaInfo>>,
+    /// Buttons a bot attached, row by row (additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buttons: Option<Vec<Vec<MessageButton>>>,
+}
+
+/// A bot's button. `kind`: `callback` (press it), `text` (reply keyboard:
+/// send its text), `url`, `web_app`, `copy` or `other`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, SimpleObject)]
+pub struct MessageButton {
+    pub text: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+impl From<vasya_core::telegram::buttons::MessageButton> for MessageButton {
+    fn from(b: vasya_core::telegram::buttons::MessageButton) -> Self {
+        Self {
+            text: b.text,
+            kind: b.kind,
+            url: b.url,
+        }
+    }
+}
+
+/// Buttons of the engine as wire types.
+pub fn buttons_dto(
+    rows: Option<Vec<Vec<vasya_core::telegram::buttons::MessageButton>>>,
+) -> Option<Vec<Vec<MessageButton>>> {
+    rows.map(|rows| {
+        rows.into_iter()
+            .map(|row| row.into_iter().map(Into::into).collect())
+            .collect()
+    })
+}
+
+/// What a bot answered to a pressed button (camelCase).
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ButtonAnswer {
+    /// False when the bot got the press but did not confirm it in time.
+    pub answered: bool,
+    /// The bot's short notice, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// The notice was meant as an alert window.
+    pub alert: bool,
+    /// A link the bot asked to open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 fn default_provider() -> String {

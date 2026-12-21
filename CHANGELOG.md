@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-22
+
+### Added
+- **A bot's buttons are visible.** Messages (`GET /accounts/{acc}/chats/{chat_id}/messages`, topics, search) and the live events `telegram:new-message` and `telegram:message-edited` now carry `buttons`: rows of `{text, kind, url?}`, where `kind` is `callback` (press it), `text` (a reply keyboard: send its text), `url`, `web_app`, `copy` or `other`. The field is left out when a message has none; older clients ignore it. Pages cached before this version show no buttons until the message is fetched again or edited.
+- **A bot's button can be pressed.** `POST /accounts/{acc}/chats/{chat_id}/messages/{message_id}/press` with `{text}` or `{row, column}` (from 0) presses an inline button as a tap in Telegram does and returns the bot's answer `{answered, message?, alert, url?}`. The message is read from Telegram at that moment, not from the cache, because bots replace their buttons; a button that is gone answers 404, two buttons with the same text or a button that is not pressable answer 400. `answered: false` means the bot got the press but did not confirm it in time: look at the chat and do not press again. Agent keys need `messages:send`; the call counts against the account's mutation limit. vasya-server 0.7.0, vasya-core 0.4.0.
+
 ## [0.17.1] - 2026-12-21
 
 ### Fixed

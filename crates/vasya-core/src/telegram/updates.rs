@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::{broadcast, RwLock};
 
+use super::buttons::{message_buttons, MessageButton};
 use super::call_state::*;
 use super::client_manager::TelegramClientWrapper;
 use super::group_call_state::ActiveGroupCalls;
@@ -85,6 +86,9 @@ pub struct NewMessageEvent {
     pub has_media: bool,
     pub media_type: Option<String>,
     pub media: Option<Vec<MediaInfoEvent>>,
+    /// Buttons a bot attached, row by row (additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buttons: Option<Vec<Vec<MessageButton>>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +99,9 @@ pub struct MessageEditedEvent {
     pub new_text: Option<String>,
     pub edit_date: i64,
     pub account_id: String,
+    /// The buttons after the edit; absent when the message has none (additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buttons: Option<Vec<Vec<MessageButton>>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,6 +184,7 @@ fn message_to_event(msg: &GrammersMessage, account_id: &str) -> NewMessageEvent 
         has_media,
         media_type,
         media,
+        buttons: message_buttons(msg.reply_markup().as_ref()),
     }
 }
 
@@ -303,6 +311,7 @@ fn handle_update(
                 },
                 edit_date: msg.date().timestamp(),
                 account_id: account_id.to_string(),
+                buttons: message_buttons(msg.reply_markup().as_ref()),
             };
 
             ctx.emit("telegram:message-edited", &event);

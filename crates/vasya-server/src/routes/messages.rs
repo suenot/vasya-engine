@@ -11,10 +11,11 @@ use grammers_session::defs::PeerRef;
 use grammers_tl_types as tl;
 use serde::Deserialize;
 use vasya_core::media::classify_media_type;
+use vasya_core::telegram::buttons::{callback_data, message_buttons, ButtonRef, PressError};
 
 use crate::auth::UserId;
 use crate::context::ServerContext;
-use crate::dto::{MediaInfo, Message};
+use crate::dto::{buttons_dto, ButtonAnswer, MediaInfo, Message};
 use crate::error::ApiError;
 use crate::peer::resolve_peer;
 use crate::routes::account_client;
@@ -77,6 +78,7 @@ fn message_to_dto(msg: &GrammersMessage, chat_id: i64) -> Message {
         date: msg.date().timestamp(),
         is_outgoing: msg.outgoing(),
         media: extract_media_info(msg),
+        buttons: buttons_dto(message_buttons(msg.reply_markup().as_ref())),
     }
 }
 
@@ -218,6 +220,7 @@ pub(crate) async fn get_messages_op(
                         date: msg.date as i64,
                         is_outgoing: msg.out,
                         media: None, // Raw TL media parsing kept simple, as in the app
+                        buttons: buttons_dto(message_buttons(msg.reply_markup.as_ref())),
                     })
                 }
                 _ => None,
@@ -832,4 +835,138 @@ pub async fn unpin_message(
 ) -> Result<StatusCode, ApiError> {
     pin_message_op(&ctx, &user.0, &account_id, chat_id, message_id, false).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PressButtonRequest {
+    /// The button's text; or name it by `row` and `column` (both from 0).
+    pub text: Option<String>,
+    pub row: Option<usize>,
+    pub column: Option<usize>,
+}
+
+impl PressButtonRequest {
+    fn target(&self) -> Result<ButtonRef<'_>, ApiError> {
+        match (self.text.as_deref(), self.row, self.column) {
+            (Some(text), None, None) if !text.trim().is_empty() => Ok(ButtonRef::Text(text)),
+            (None, Some(row), Some(column)) => Ok(ButtonRef::At(row, column)),
+            _ => Err(ApiError::BadRequest(
+                "Name the button by its text, or by row and column (from 0)".into(),
+            )),
+        }
+    }
+}
+
+/// Press an inline button of a bot's message, as a tap in Telegram does. The
+/// message is read from Telegram, never from the cache: a bot often replaces
+/// its buttons, and an old payload would press the wrong one.
+pub(crate) async fn press_button_op(
+    ctx: &Arc<ServerContext>,
+    user: &UserId,
+    account_id: &str,
+    chat_id: i64,
+    message_id: i32,
+    req: &PressButtonRequest,
+) -> Result<ButtonAnswer, ApiError> {
+    if message_id <= 0 {
+        return Err(ApiError::BadRequest("Message id must be positive".into()));
+    }
+    let target = req.target()?;
+    let wrapper = account_client(ctx, user, account_id).await?;
+    ctx.rate.check_mutation(account_id)?;
+    let chat = resolve_peer(&wrapper, chat_id).await?;
+    let message = wrapper
+        .client
+        .get_messages_by_id(PeerRef::from(&chat), &[message_id])
+        .await
+        .map_err(|e| ApiError::telegram(format!("Failed to get the message: {e}")))?
+        .into_iter()
+        .next()
+        .flatten()
+        .ok_or_else(|| {
+            ApiError::NotFound(format!("Message {message_id} not found in chat {chat_id}"))
+        })?;
+    let data = callback_data(message.reply_markup().as_ref(), &target).map_err(|e| match e {
+        PressError::NotFound => ApiError::NotFound("The message has no such button now".into()),
+        PressError::Ambiguous => ApiError::BadRequest(
+            "Several buttons have this text; name one by row and column".into(),
+        ),
+        PressError::NotCallback(why) => ApiError::BadRequest(why),
+    })?;
+    let answer = wrapper
+        .client
+        .invoke(&tl::functions::messages::GetBotCallbackAnswer {
+            game: false,
+            peer: PeerRef::from(&chat).into(),
+            msg_id: message_id,
+            data: Some(data),
+            password: None,
+        })
+        .await;
+    match answer {
+        Ok(tl::enums::messages::BotCallbackAnswer::Answer(a)) => Ok(ButtonAnswer {
+            answered: true,
+            message: a.message.filter(|m| !m.is_empty()),
+            alert: a.alert,
+            url: a.url,
+        }),
+        // The bot received the press but did not confirm it in time; what it
+        // did shows in the chat. Reporting an error here would invite a
+        // second press.
+        Err(e) if e.is("BOT_RESPONSE_TIMEOUT") => Ok(ButtonAnswer {
+            answered: false,
+            message: None,
+            alert: false,
+            url: None,
+        }),
+        Err(e) => Err(ApiError::telegram(format!(
+            "Failed to press the button: {e}"
+        ))),
+    }
+}
+
+/// POST /accounts/{acc}/chats/{chat_id}/messages/{message_id}/press  {text} or {row, column}
+pub async fn press_button(
+    State(ctx): State<Arc<ServerContext>>,
+    user: Extension<UserId>,
+    Path((account_id, chat_id, message_id)): Path<(String, i64, i32)>,
+    Json(req): Json<PressButtonRequest>,
+) -> Result<Json<ButtonAnswer>, ApiError> {
+    Ok(Json(
+        press_button_op(&ctx, &user.0, &account_id, chat_id, message_id, &req).await?,
+    ))
+}
+
+#[cfg(test)]
+mod press_button_tests {
+    use super::*;
+
+    fn req(text: Option<&str>, row: Option<usize>, column: Option<usize>) -> PressButtonRequest {
+        PressButtonRequest {
+            text: text.map(Into::into),
+            row,
+            column,
+        }
+    }
+
+    #[test]
+    fn a_button_is_named_by_text_or_by_position() {
+        assert_eq!(
+            req(Some("Ok"), None, None).target().unwrap(),
+            ButtonRef::Text("Ok")
+        );
+        assert_eq!(
+            req(None, Some(1), Some(0)).target().unwrap(),
+            ButtonRef::At(1, 0)
+        );
+        for bad in [
+            req(None, None, None),
+            req(Some(" "), None, None),
+            req(None, Some(1), None),
+            req(Some("Ok"), Some(0), Some(0)),
+        ] {
+            assert!(matches!(bad.target(), Err(ApiError::BadRequest(_))));
+        }
+    }
 }

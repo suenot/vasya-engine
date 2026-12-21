@@ -68,6 +68,8 @@ pub(crate) fn required_scope(method: &Method, segments: &[&str]) -> Option<&'sta
         ["accounts", _, "messages", "forward"] => Some("messages:forward"),
         ["accounts", _, "chats", _, "messages", "delete"] => Some("messages:delete"),
         ["accounts", _, "chats", _, "messages", _, "pin"] => Some("messages:edit"),
+        // Pressing a bot's button speaks for the account, like a message.
+        ["accounts", _, "chats", _, "messages", _, "press"] => Some("messages:send"),
         ["accounts", _, "chats", _, "messages", _] => Some("messages:edit"), // PUT
         ["accounts", _, "chats", _, "read"] => Some("messages:send"),
         ["accounts", _, "search"] => Some("chats:read"),
@@ -345,6 +347,11 @@ mod tests {
             (
                 "POST",
                 "/api/v1/accounts/a1/chats/5/read",
+                Some("messages:send"),
+            ),
+            (
+                "POST",
+                "/api/v1/accounts/a1/chats/5/messages/9/press",
                 Some("messages:send"),
             ),
             (
