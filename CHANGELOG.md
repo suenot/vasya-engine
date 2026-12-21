@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-21
+
+### Fixed
+- **Chat pictures of channels and groups load.** `GET /accounts/{acc}/chats/{chatId}/photo` answered 404 for many channels and groups that have a picture: it looked the picture up in the profile photo list, which for a channel or group means searching its history for photo-change messages, often long gone. The route now downloads the picture the chat shows now (160 px), straight from the peer the server already holds, with no lookup before the download, and falls back to the profile photo list only when that download fails. A chat whose peer carries no picture answers 404 at once, without a request to Telegram (about half of a typical list). A failed download no longer leaves a partial file that would be served as the picture. Cached pictures stay as they are.
+- **Chat pictures no longer trip FLOOD_WAIT.** For a chat missing from the server's peer cache the route walked every dialog of the account, so a chat list asking for the pictures of its rows (three at a time, an account with 1600 chats) ran several full listings at once and Telegram answered with FLOOD_WAIT, which also held up messaging. The route now serves only chats the server has listed and answers others with 429 and `Retry-After: 5`; the listing the app starts on opening an account fills the cache within seconds. CORS now exposes `Retry-After`, so the web page can wait as long as a 429 asks. vasya-server 0.6.1.
+
 ## [0.17.0] - 2026-12-20
 
 ### Added

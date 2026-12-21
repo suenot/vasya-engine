@@ -28,6 +28,12 @@ fn remember_miss(account_id: &str, chat_id: i64) {
     misses.insert((account_id.to_string(), chat_id), Instant::now());
 }
 
+/// A chat the server has already listed, without asking Telegram. For callers that may come
+/// often and can wait, such as chat pictures: `resolve_peer` walks every dialog on a miss.
+pub async fn cached_peer(wrapper: &TelegramClientWrapper, chat_id: i64) -> Option<grammers_client::types::Peer> {
+    wrapper.peers.read().await.get(&chat_id).cloned()
+}
+
 pub async fn resolve_peer(
     wrapper: &TelegramClientWrapper,
     chat_id: i64,
