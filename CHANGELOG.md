@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-22
+
+### Fixed
+- **Plain private messages show up at once.** Telegram pushes a private message without buttons or media in a compact form that holds only the other user's id, and grammers-session 0.8 filed it under a basic group with that id. The live event `telegram:new-message` carried a wrong `chatId`, vasya-server did not store the message, and `GET /accounts/{acc}/chats/{chat_id}/messages` kept serving the cached page without it until a restart, while the chat list already named it as the last message. The patched `grammers-session` now keeps the private chat, for incoming messages and for your own from another device. Clients that build the engine themselves need this tag in `[patch.crates-io]` too. vasya-server 0.7.1.
+
 ## [0.18.0] - 2026-12-22
 
 ### Added
