@@ -1,6 +1,7 @@
 //! Telegram module for handling Telegram API interactions
 
 pub mod auth;
+pub mod buttons;
 pub mod call_state;
 pub mod calls;
 pub mod client_manager;
