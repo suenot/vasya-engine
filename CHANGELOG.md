@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.18.2] - 2026-12-22
+
+### Fixed
+- **Live private messages say who wrote them.** Telegram pushes a plain private message without its sender, so the live event `telegram:new-message` and the cached message had an empty `fromUserId` and `senderName`, while the same message read from Telegram had both. In a private chat an incoming message now takes them from the stored chat. vasya-server 0.7.2.
+
 ## [0.18.1] - 2026-12-22
 
 ### Fixed
