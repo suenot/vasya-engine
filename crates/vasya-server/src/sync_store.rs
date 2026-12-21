@@ -446,6 +446,36 @@ fn recover(store: &Store, refresh: Option<&RefreshTx>, payload: &Value) {
     }
 }
 
+/// Telegram pushes a plain private message without its sender. In a private
+/// chat an incoming message can only come from the other side, so take the
+/// sender from the stored chat, for the cache and for live clients alike.
+fn fill_private_sender(store: &Store, event: &str, payload: &mut Value) -> anyhow::Result<()> {
+    if event != "telegram:new-message"
+        || payload["isOutgoing"] != Value::Bool(false)
+        || !(payload["fromUserId"].is_null() || payload["senderName"].is_null())
+    {
+        return Ok(());
+    }
+    let (Some(account), Some(chat_id)) =
+        (payload["accountId"].as_str(), payload["chatId"].as_i64())
+    else {
+        return Ok(());
+    };
+    let Some(chat) = store.chat(account, chat_id)? else {
+        return Ok(());
+    };
+    if chat.data["chatType"] != "user" {
+        return Ok(());
+    }
+    if payload["fromUserId"].is_null() {
+        payload["fromUserId"] = chat_id.into();
+    }
+    if payload["senderName"].is_null() {
+        payload["senderName"] = chat.data["title"].clone();
+    }
+    Ok(())
+}
+
 /// Event sink decorator. Persisted kinds go to a writer thread, which
 /// commits them to the store and only then forwards them, so a client that
 /// reacts to an event by reading the cache sees it; the update pump never
@@ -486,7 +516,10 @@ pub fn persisting_sink(
     let spawned = std::thread::Builder::new()
         .name("vasya-store-writer".into())
         .spawn(move || {
-            for (event, payload) in rx {
+            for (event, mut payload) in rx {
+                if let Err(e) = fill_private_sender(&store, &event, &mut payload) {
+                    tracing::warn!(event, error = %e, "store: reading a message's chat failed");
+                }
                 match apply_event(&store, &event, payload.clone()) {
                     Ok(hints) => {
                         if let Some(refresh) = &refresh {
@@ -1059,6 +1092,45 @@ mod tests {
             "{seen:?}"
         );
         assert!(seen.iter().any(|(e, _)| e == "telegram:typing"));
+    }
+
+    struct Payloads(std::sync::Mutex<mpsc::Sender<Value>>);
+
+    impl EventSink for Payloads {
+        fn emit(&self, _event: &str, payload: Value) {
+            let _ = self.0.lock().unwrap().send(payload);
+        }
+    }
+
+    #[test]
+    fn a_private_message_without_a_sender_gets_the_other_side() {
+        let store = Arc::new(store_with_chat());
+        let mut group = store.chat("acc", 42).unwrap().unwrap();
+        group.chat_id = -7;
+        group.data["id"] = (-7).into();
+        group.data["chatType"] = "group".into();
+        store.upsert_chats("acc", &[group]).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let sink = persisting_sink(Arc::new(Payloads(tx.into())), store.clone(), None);
+        let publish = |id: i32, chat_id: i64, outgoing: bool| {
+            let mut payload = new_message(id, chat_id, 200, outgoing);
+            payload["fromUserId"] = Value::Null;
+            payload["senderName"] = Value::Null;
+            sink.emit("telegram:new-message", payload);
+            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        };
+
+        let live = publish(5, 42, false);
+        assert_eq!(live["fromUserId"], 42);
+        assert_eq!(live["senderName"], "Alice");
+        let stored = store.message("acc", 42, 5).unwrap().unwrap();
+        assert_eq!(stored["from_user_id"], 42);
+        assert_eq!(stored["sender_name"], "Alice");
+
+        // Your own message is not from the other side, and a group does not
+        // tell who wrote.
+        assert_eq!(publish(6, 42, true)["fromUserId"], Value::Null);
+        assert_eq!(publish(7, -7, false)["senderName"], Value::Null);
     }
 
     #[tokio::test]
