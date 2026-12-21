@@ -15,7 +15,7 @@ use crate::auth::UserId;
 use crate::context::ServerContext;
 use crate::error::ApiError;
 use crate::flood::with_flood_wait_retry;
-use crate::peer::resolve_peer;
+use crate::peer::{cached_peer, resolve_peer};
 use crate::routes::account_client;
 
 /// Read a cached file from disk into a bytes response.
@@ -177,22 +177,45 @@ pub async fn chat_photo(
     let file_path = avatars_dir.join(format!("chat_{}.jpg", chat_id.unsigned_abs()));
 
     if !file_path.exists() {
-        let peer = resolve_peer(&wrapper, chat_id).await?;
-
-        let photo = with_flood_wait_retry(|| async {
-            let mut photos = wrapper.client.iter_profile_photos(&peer);
-            photos.next().await
-        })
-        .await
-        .map_err(|e| ApiError::telegram(format!("Error getting profile photos: {e}")))?;
-
-        let Some(photo) = photo else {
-            return Err(ApiError::NotFound("No profile photo".into()));
+        // Only a chat the server has listed. Resolving any other one walks every dialog, and a
+        // chat list asking for the pictures of its rows would trip FLOOD_WAIT for the whole
+        // account. The listing the app starts on opening an account fills the cache within
+        // seconds, so "ask again shortly" is the answer, not "no picture".
+        let Some(peer) = cached_peer(&wrapper, chat_id).await else {
+            return Err(ApiError::RateLimited { retry_after_secs: 5 });
         };
 
-        with_flood_wait_retry(|| async { wrapper.client.download_media(&photo, &file_path).await })
+        // The picture the chat shows now, from the peer already in hand: no lookup before the
+        // download (160 px, the list size), and it works for channels and groups, where the
+        // profile photo list below only finds photo-change messages that may be long gone.
+        let mut current = false;
+        if let Some(photo) = peer.photo(false) {
+            match with_flood_wait_retry(|| async { wrapper.client.download_media(&photo, &file_path).await }).await {
+                Ok(()) => current = true,
+                Err(e) => {
+                    tracing::debug!(chat_id = chat_id, error = %e, "Current chat photo download failed");
+                    // A partial file would be served as the picture from now on.
+                    let _ = tokio::fs::remove_file(&file_path).await;
+                }
+            }
+        }
+
+        if !current {
+            let photo = with_flood_wait_retry(|| async {
+                let mut photos = wrapper.client.iter_profile_photos(&peer);
+                photos.next().await
+            })
             .await
-            .map_err(|e| ApiError::telegram(format!("Failed to download profile photo: {e}")))?;
+            .map_err(|e| ApiError::telegram(format!("Error getting profile photos: {e}")))?;
+
+            let Some(photo) = photo else {
+                return Err(ApiError::NotFound("No profile photo".into()));
+            };
+
+            with_flood_wait_retry(|| async { wrapper.client.download_media(&photo, &file_path).await })
+                .await
+                .map_err(|e| ApiError::telegram(format!("Failed to download profile photo: {e}")))?;
+        }
     }
 
     serve_file(&file_path, "image/jpeg", "inline").await

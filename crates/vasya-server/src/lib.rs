@@ -333,11 +333,13 @@ pub fn build_router(ctx: Arc<ServerContext>) -> axum::Router {
 /// do not let a `*` wildcard cover `Authorization` (Firefox warns on every
 /// call and will block them), and a fixed list would go stale whenever a
 /// route reads a new header (x-file-name, x-caption, x-csrf-token, ...).
+/// `Retry-After` is exposed so the page can wait as long as a 429 asks.
 pub fn cors_layer(origin: axum::http::HeaderValue) -> tower_http::cors::CorsLayer {
     tower_http::cors::CorsLayer::new()
         .allow_origin(origin)
         .allow_methods(tower_http::cors::Any)
         .allow_headers(tower_http::cors::AllowHeaders::mirror_request())
+        .expose_headers([axum::http::header::RETRY_AFTER])
 }
 
 /// Load sessions from disk and start an update pump (events → bus) for each.
@@ -769,6 +771,28 @@ mod tests {
             .to_ascii_lowercase();
         assert!(allowed.contains("authorization"), "{allowed}");
         assert!(allowed.contains("x-file-name"), "{allowed}");
+    }
+
+    #[tokio::test]
+    async fn cors_exposes_retry_after() {
+        let origin = "http://127.0.0.1:8791";
+        let (_dir, app) = test_app("tok");
+        let app = app.layer(cors_layer(axum::http::HeaderValue::from_static(origin)));
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/accounts")
+                    .header("origin", origin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let exposed = res.headers()["access-control-expose-headers"]
+            .to_str()
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(exposed.contains("retry-after"), "{exposed}");
     }
 
     #[tokio::test]
