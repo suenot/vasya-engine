@@ -187,20 +187,18 @@ pub async fn chat_photo(
 
         // The picture the chat shows now, from the peer already in hand: no lookup before the
         // download (160 px, the list size), and it works for channels and groups, where the
-        // profile photo list below only finds photo-change messages that may be long gone.
-        let mut current = false;
-        if let Some(photo) = peer.photo(false) {
-            match with_flood_wait_retry(|| async { wrapper.client.download_media(&photo, &file_path).await }).await {
-                Ok(()) => current = true,
-                Err(e) => {
-                    tracing::debug!(chat_id = chat_id, error = %e, "Current chat photo download failed");
-                    // A partial file would be served as the picture from now on.
-                    let _ = tokio::fs::remove_file(&file_path).await;
-                }
-            }
-        }
+        // profile photo list only finds photo-change messages that may be long gone. A peer
+        // without one has no picture we may see, so the list is not asked either.
+        let Some(current) = peer.photo(false) else {
+            return Err(ApiError::NotFound("No profile photo".into()));
+        };
+        let downloaded =
+            with_flood_wait_retry(|| async { wrapper.client.download_media(&current, &file_path).await }).await;
+        if let Err(e) = downloaded {
+            tracing::debug!(chat_id = chat_id, error = %e, "Current chat photo download failed");
+            // A partial file would be served as the picture from now on.
+            let _ = tokio::fs::remove_file(&file_path).await;
 
-        if !current {
             let photo = with_flood_wait_retry(|| async {
                 let mut photos = wrapper.client.iter_profile_photos(&peer);
                 photos.next().await
@@ -212,9 +210,12 @@ pub async fn chat_photo(
                 return Err(ApiError::NotFound("No profile photo".into()));
             };
 
-            with_flood_wait_retry(|| async { wrapper.client.download_media(&photo, &file_path).await })
-                .await
-                .map_err(|e| ApiError::telegram(format!("Failed to download profile photo: {e}")))?;
+            if let Err(e) =
+                with_flood_wait_retry(|| async { wrapper.client.download_media(&photo, &file_path).await }).await
+            {
+                let _ = tokio::fs::remove_file(&file_path).await;
+                return Err(ApiError::telegram(format!("Failed to download profile photo: {e}")));
+            }
         }
     }
 
