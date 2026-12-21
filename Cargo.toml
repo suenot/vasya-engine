@@ -4,13 +4,14 @@ exclude = ["sidecars/whatsapp-personal"]
 members = ["crates/vasya-channel", "crates/vasya-channel-discord", "crates/vasya-channel-email", "crates/vasya-channel-whatsapp", "crates/vasya-core", "crates/vasya-server", "crates/vasya-store"]
 
 [workspace.package]
-version = "0.18.0"
+version = "0.18.1"
 edition = "2021"
 license = "Unlicense"
 
 # Fixes the channel-id range (grammers-session 0.8 panics with `unreachable!()`
-# on some channels). Consumers must repeat this patch in their own top-level
-# Cargo.toml: Cargo ignores [patch] in dependencies.
+# on some channels) and the peer of a short private message, which 0.8 files
+# under a basic group with the user's id. Consumers must repeat this patch in
+# their own top-level Cargo.toml: Cargo ignores [patch] in dependencies.
 [patch.crates-io]
 grammers-session = { path = "vendor/grammers-session" }
 # grammers-mtsender 0.8.1 turns a read error into an InvocationError through two

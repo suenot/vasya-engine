@@ -8,7 +8,7 @@ The single source of truth for the Vasya messenger engine, shared by every clien
 - `crates/vasya-channel-discord`: Discord bot provider on the `twilight` libraries: server channels as chats, history, send, live messages, and a list of messages that wait for an answer.
 - `crates/vasya-core`: Tauri-free Telegram engine (grammers): sessions, updates, media, STT, translation.
 - `crates/vasya-server`: REST / GraphQL / SSE API over the core (library and standalone binary). Hosts the Telegram `ChannelProvider` adapter and `/api/v1/providers` (list, accounts, admin-only enable/disable, saved in `providers.json`).
-- `vendor/grammers-session`: patched grammers-session (channel-id range fix).
+- `vendor/grammers-session`: patched grammers-session (channel-id range; plain private messages stay in the private chat).
 
 Used by [vasyaapp](https://github.com/suenot/vasyaapp) (Tauri + web) and
 [vasyaapp-native](https://github.com/suenot/vasyaapp-native) (GPUI, Iced) as a git
@@ -18,11 +18,11 @@ dependency pinned to a tag. Fix a bug here once and every client gets it.
 
 ```toml
 [dependencies]
-vasya-core = { git = "https://github.com/suenot/vasya-engine", tag = "v0.14.4" }
+vasya-core = { git = "https://github.com/suenot/vasya-engine", tag = "v0.18.1" }
 
 [patch.crates-io]
-grammers-session = { git = "https://github.com/suenot/vasya-engine", tag = "v0.14.4" }
-grammers-mtsender = { git = "https://github.com/suenot/vasya-engine", tag = "v0.14.4" }
+grammers-session = { git = "https://github.com/suenot/vasya-engine", tag = "v0.18.1" }
+grammers-mtsender = { git = "https://github.com/suenot/vasya-engine", tag = "v0.18.1" }
 ```
 
 Both patches are required: the engine ships fixed copies of these two grammers

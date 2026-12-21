@@ -61,8 +61,10 @@ fn update_short_message(short: tl::types::UpdateShortMessage) -> tl::types::Upda
                 id: short.id,
                 from_id: None,
                 from_boosts_applied: None,
-                peer_id: tl::types::PeerChat {
-                    chat_id: short.user_id,
+                // A short message is always a private one: `user_id` is the other
+                // side. Upstream 0.8 put it into `PeerChat` here (fixed in 0.10).
+                peer_id: tl::types::PeerUser {
+                    user_id: short.user_id,
                 }
                 .into(),
                 saved_peer_id: None,
