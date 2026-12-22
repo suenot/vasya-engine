@@ -54,6 +54,8 @@ fn to_chat(c: dto::Chat) -> Chat {
         title: c.title,
         username: c.username,
         phone: None,
+        unread: None,
+        last_message: None,
     }
 }
 

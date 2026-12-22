@@ -1,6 +1,6 @@
 [package]
 name = "vasya-server"
-version = "0.7.2"
+version = "0.8.0"
 description = "Telegram session host: axum REST API over vasya-core (library + standalone binary)"
 edition = "2021"
 
@@ -18,6 +18,7 @@ vasya-channel = { path = "../vasya-channel" }
 vasya-store = { path = "../vasya-store" }
 vasya-channel-discord = { path = "../vasya-channel-discord", optional = true }
 vasya-channel-email = { path = "../vasya-channel-email", optional = true }
+vasya-channel-linkedin = { path = "../vasya-channel-linkedin", optional = true }
 vasya-channel-whatsapp = { path = "../vasya-channel-whatsapp", optional = true }
 chacha20poly1305 = { version = "0.10", optional = true }
 async-trait = "0.1"
@@ -56,9 +57,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [features]
-default = ["email", "whatsapp", "discord"]
+default = ["email", "whatsapp", "discord", "linkedin"]
 discord = ["dep:vasya-channel-discord", "dep:chacha20poly1305"]
 email = ["dep:vasya-channel-email", "dep:chacha20poly1305"]
+linkedin = ["dep:vasya-channel-linkedin"]
 whatsapp = ["dep:vasya-channel-whatsapp", "dep:chacha20poly1305"]
 
 [dev-dependencies]

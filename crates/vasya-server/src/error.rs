@@ -31,6 +31,9 @@ pub enum ApiError {
     /// to 429 with Retry-After so agents can back off safely.
     #[error("{0}")]
     Telegram(String),
+    /// A program behind a provider failed; the message is safe to show (502).
+    #[error("{0}")]
+    Upstream(String),
     #[error("{0}")]
     Internal(String),
 }
@@ -74,6 +77,7 @@ impl IntoResponse for ApiError {
                     (StatusCode::BAD_GATEWAY, None, m)
                 }
             }
+            ApiError::Upstream(m) => (StatusCode::BAD_GATEWAY, None, m),
             ApiError::Internal(m) => {
                 tracing::error!(error = %m, "internal error");
                 (

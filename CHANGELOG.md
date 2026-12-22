@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-22
+
+### Added
+- **LinkedIn messages.** New provider `linkedin` (crate `vasya-channel-linkedin`), a client of the separate [linkedin-automation](https://github.com/suenot/linkedin-automation) service, which works in a signed-in browser on your computer. Chats, history, sending text and live messages (`linkedin:new-message`) use the generic provider routes; `/api/v1/linkedin/accounts` lists accounts, opens the sign-in window and removes an account (human session only). Off until `VASYA_LINKEDIN_URL` and `VASYA_LINKEDIN_TOKEN` are set, and only with `AUTH_MODE=embedded`. Automation breaks LinkedIn's terms and an account can be restricted. Checked against a stand-in service, not yet with a live LinkedIn account. vasya-server 0.8.0.
+- **Chats can carry `unread` and `last_message`** in `GET /providers/{id}/accounts/{acc}/chats` when the provider's list has them (LinkedIn for now), so a client needs no history request per chat.
+
+### Changed
+- An error of a program behind a provider can reach the client as 502 with its text (`ProviderError::Upstream`), not only as "Internal server error". Code that matches `ProviderError` exhaustively needs the new variant.
+
 ## [0.18.2] - 2026-12-22
 
 ### Fixed

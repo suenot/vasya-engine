@@ -71,6 +71,9 @@ pub struct ServerOptions {
     /// Discord gateway override (tests); `None` connects to Discord.
     #[cfg(feature = "discord")]
     pub discord_gateway: Option<Arc<dyn vasya_channel_discord::gateway::Gateway>>,
+    /// The linkedin-automation service. Used in embedded mode only: it holds one person's accounts.
+    #[cfg(feature = "linkedin")]
+    pub linkedin: Option<vasya_channel_linkedin::service::HttpService>,
     /// Mail transport override (tests); `None` uses real IMAP/SMTP over TLS.
     #[cfg(feature = "email")]
     pub mail_backend: Option<Arc<dyn vasya_channel_email::MailBackend>>,
@@ -107,6 +110,8 @@ impl ServerOptions {
             discord_api: None,
             #[cfg(feature = "discord")]
             discord_gateway: None,
+            #[cfg(feature = "linkedin")]
+            linkedin: None,
             #[cfg(feature = "email")]
             mail_backend: None,
             #[cfg(feature = "whatsapp")]
@@ -192,6 +197,37 @@ pub fn build_context(
         provider
     };
 
+    // The service does not know users, so on a server with several of them everyone would see
+    // the same LinkedIn accounts.
+    #[cfg(feature = "linkedin")]
+    let linkedin = options
+        .linkedin
+        .clone()
+        .filter(|_| {
+            let single = matches!(options.auth, AuthMode::EmbeddedLocal { .. });
+            if !single {
+                tracing::error!("LinkedIn works only with AUTH_MODE=embedded; it stays off");
+            }
+            single
+        })
+        .map(|service| {
+            let provider = Arc::new(vasya_channel_linkedin::LinkedInProvider::new(service));
+            let bus = events.clone();
+            provider.set_notifier(Arc::new(move |e: vasya_channel::ChannelEvent| {
+                use vasya_core::events::EventSink;
+                bus.emit(
+                    "linkedin:new-message",
+                    serde_json::json!({
+                        "provider": "linkedin",
+                        "accountId": e.account_id.0,
+                        "chatId": e.chat_id.map(|c| c.0),
+                        "message": e.payload,
+                    }),
+                );
+            }));
+            provider
+        });
+
     // The chat/message cache shares the master key with the other stores.
     // Without the key the server still runs, just without cache and sync.
     let store = match manager.master_key_provider().get_or_create() {
@@ -273,6 +309,10 @@ pub fn build_context(
             registry.register(discord.clone(), true);
             #[cfg(feature = "email")]
             registry.register(email.clone(), true);
+            #[cfg(feature = "linkedin")]
+            if let Some(linkedin) = &linkedin {
+                registry.register(linkedin.clone(), true);
+            }
             #[cfg(feature = "whatsapp")]
             registry.register(whatsapp.clone(), true);
             for id in &disabled_providers {
@@ -286,6 +326,8 @@ pub fn build_context(
         discord: Some(discord),
         #[cfg(feature = "email")]
         email: Some(email),
+        #[cfg(feature = "linkedin")]
+        linkedin,
         #[cfg(feature = "whatsapp")]
         whatsapp: Some(whatsapp),
         #[cfg(feature = "whatsapp")]
@@ -1931,6 +1973,107 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(body_json(res).await["configured"], true);
+    }
+
+    #[cfg(feature = "linkedin")]
+    mod linkedin_tests {
+        use super::*;
+        use axum::{routing::{get, post}, Json};
+        use serde_json::json;
+
+        const TOKEN: &str = "service-token-0123456789";
+
+        /// A stand-in for linkedin-automation with one signed-in account.
+        async fn service() -> vasya_channel_linkedin::service::HttpService {
+            let account = json!({ "account": "linkedin-1", "name": "Me", "handle": "me", "status": "ready", "error": null });
+            let app = axum::Router::new()
+                .route(
+                    "/accounts",
+                    get(move || async move { Json(json!({ "accounts": [account] })) })
+                        .post(|| async { (StatusCode::ACCEPTED, Json(json!({ "account": "linkedin-2", "status": "signing_in" }))) }),
+                )
+                .route(
+                    "/accounts/linkedin-1/conversations/2-a/messages",
+                    post(|| async { (StatusCode::BAD_GATEWAY, Json(json!({ "status": "uncertain", "message": null }))) }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            vasya_channel_linkedin::service::HttpService::new(&base, TOKEN).unwrap()
+        }
+
+        fn context(auth: AuthMode, service: Option<vasya_channel_linkedin::service::HttpService>) -> (tempfile::TempDir, Arc<ServerContext>) {
+            let dir = tempfile::tempdir().unwrap();
+            let manager = Arc::new(TelegramClientManager::with_key_provider(
+                dir.path().join("sessions"),
+                1,
+                "hash".into(),
+                Arc::new(vasya_core::telegram::master_key::FileKeyProvider::new(dir.path().join("master.key"))),
+            ));
+            let mut options = ServerOptions::new(auth, dir.path().join("data"));
+            options.linkedin = service;
+            let ctx = build_context(manager, options).unwrap();
+            (dir, ctx)
+        }
+
+        fn embedded() -> AuthMode {
+            AuthMode::EmbeddedLocal { token: "tok".into() }
+        }
+
+        async fn call(app: &axum::Router, token: &str, method: &str, path: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(if body.is_null() { Body::empty() } else { Body::from(body.to_string()) })
+                .unwrap();
+            let res = app.clone().oneshot(request).await.unwrap();
+            let status = res.status();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            (status, serde_json::from_slice(&bytes).unwrap_or_default())
+        }
+
+        #[tokio::test]
+        async fn the_owner_manages_accounts_and_an_agent_key_does_not() {
+            let (_dir, ctx) = context(embedded(), Some(service().await));
+            let app = build_router(ctx);
+            let none = serde_json::Value::Null;
+            let (status, list) = call(&app, "tok", "GET", "/api/v1/linkedin/accounts", none.clone()).await;
+            assert_eq!((status, list[0]["account_id"].as_str(), list[0]["status"].as_str()), (StatusCode::OK, Some("linkedin-1"), Some("ready")));
+            let (status, added) = call(&app, "tok", "POST", "/api/v1/linkedin/accounts", none.clone()).await;
+            assert_eq!((status, added["account_id"].as_str()), (StatusCode::OK, Some("linkedin-2")));
+
+            let key = json!({ "name": "bot", "scopes": ["messages:read", "messages:send"] });
+            let (_, key) = call(&app, "tok", "POST", "/api/v1/agent-keys", key).await;
+            let agent = key["secret"].as_str().unwrap();
+            for (method, path) in [
+                ("GET", "/api/v1/linkedin/accounts"),
+                ("POST", "/api/v1/linkedin/accounts"),
+                ("POST", "/api/v1/linkedin/accounts/linkedin-1/login"),
+                ("DELETE", "/api/v1/linkedin/accounts/linkedin-1"),
+            ] {
+                assert_eq!(call(&app, agent, method, path, none.clone()).await.0, StatusCode::FORBIDDEN, "{method} {path}");
+            }
+        }
+
+        #[tokio::test]
+        async fn an_unconfirmed_send_tells_the_person_to_check_first() {
+            let (_dir, ctx) = context(embedded(), Some(service().await));
+            let path = "/api/v1/providers/linkedin/accounts/linkedin-1/chats/2-a/messages";
+            let (status, body) = call(&build_router(ctx), "tok", "POST", path, json!({ "text": "Hi" })).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert!(body["error"].as_str().unwrap().contains("may have been sent"), "{body}");
+        }
+
+        #[tokio::test]
+        async fn it_is_off_without_the_service_and_on_a_server_with_many_users() {
+            let (_dir, ctx) = context(AuthMode::Jwt { secret: "s".repeat(32) }, Some(service().await));
+            assert!(ctx.linkedin.is_none());
+            let (_dir, ctx) = context(embedded(), None);
+            let (status, _) = call(&build_router(ctx), "tok", "GET", "/api/v1/linkedin/accounts", serde_json::Value::Null).await;
+            assert!(status.is_client_error() || status == StatusCode::NOT_IMPLEMENTED, "{status}");
+        }
     }
 
     #[cfg(feature = "discord")]

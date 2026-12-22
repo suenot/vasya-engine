@@ -200,6 +200,7 @@ pub(crate) fn provider_error(e: ProviderError) -> ApiError {
         ProviderError::InvalidInput(m) => ApiError::BadRequest(m),
         ProviderError::NotFound(m) => ApiError::NotFound(m),
         ProviderError::Forbidden(m) => ApiError::Forbidden(m),
+        ProviderError::Upstream(m) => ApiError::Upstream(m),
         ProviderError::Other(m) => ApiError::Internal(m),
     }
 }

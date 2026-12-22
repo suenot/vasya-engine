@@ -854,6 +854,8 @@ impl ChannelProvider for WhatsAppProvider {
                 title: if c.title.is_empty() { k.clone() } else { c.title.clone() },
                 username: None,
                 phone: c.phone.clone(),
+                unread: None,
+                last_message: None,
             })
             .collect())
     }
