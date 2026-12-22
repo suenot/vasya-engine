@@ -147,10 +147,10 @@ pub async fn agent_policy(
     // (Note: /telegram/login/* stays agent-allowed via the scope map below.)
     if segments.as_slice() == ["telegram", "credentials"] || matches!(
             segments.first(),
-            Some(&"email") | Some(&"whatsapp") | Some(&"discord")
+            Some(&"email") | Some(&"whatsapp") | Some(&"discord") | Some(&"linkedin")
         ) {
         return Err(ApiError::Forbidden(
-            "Agent keys cannot manage email, WhatsApp, Discord or Telegram credentials".into(),
+            "Agent keys cannot manage email, WhatsApp, Discord, LinkedIn or Telegram credentials".into(),
         ));
     }
 

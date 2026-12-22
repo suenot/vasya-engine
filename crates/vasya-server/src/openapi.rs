@@ -38,6 +38,11 @@ pub async fn openapi_json() -> Json<serde_json::Value> {
             "get": op("List the caller's email accounts; never includes the password (human session only)", "email"),
             "post": op("Add an email account: verifies IMAP and SMTP over TLS, stores the config encrypted per user (human session only)", "email") },
         "/api/v1/email/accounts/{acc}": { "delete": op("Remove the caller's email account (human session only)", "email") },
+        "/api/v1/linkedin/accounts": {
+            "get": op("List the LinkedIn accounts of the linkedin-automation service with their status: signing_in, starting, ready, signed_out or error (human session only)", "linkedin"),
+            "post": op("Open a LinkedIn sign-in window on the computer where the service runs, for a new account; answers at once with its id (human session only)", "linkedin") },
+        "/api/v1/linkedin/accounts/{acc}": { "delete": op("Remove the LinkedIn account and its saved session (human session only)", "linkedin") },
+        "/api/v1/linkedin/accounts/{acc}/login": { "post": op("Open the sign-in window again for a signed-out account (human session only)", "linkedin") },
         "/api/v1/whatsapp/accounts": {
             "get": op("List the caller's WhatsApp accounts (import or cloud); never includes secrets (human session only)", "whatsapp"),
             "post": op("Add a WhatsApp account: kind import (chats from export files) or cloud (official Cloud API number, token verified, stored encrypted) (human session only)", "whatsapp") },

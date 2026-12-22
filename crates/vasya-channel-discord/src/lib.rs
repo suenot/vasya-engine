@@ -387,6 +387,8 @@ impl ChannelProvider for DiscordProvider {
                 title: format!("{} · #{}", c.guild_name, c.name),
                 username: None,
                 phone: None,
+                unread: None,
+                last_message: None,
             })
             .collect();
         // Direct messages with the bot are not listed by Discord: the ones seen live are added.
@@ -406,6 +408,8 @@ impl ChannelProvider for DiscordProvider {
                 title: name,
                 username: None,
                 phone: None,
+                unread: None,
+                last_message: None,
             });
         }
         if let Some(after) = &page.offset_id {

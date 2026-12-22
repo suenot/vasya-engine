@@ -9,6 +9,8 @@
 //!   AUTH_MODE            "jwt" | "embedded"      (default jwt)
 //!   JWT_SECRET           HS256 secret            (required in jwt mode; share with backend/)
 //!   VASYA_LOCAL_TOKEN    bearer token            (embedded mode; generated+printed if unset)
+//!   VASYA_LINKEDIN_URL   linkedin-automation     (optional, e.g. http://127.0.0.1:8793; embedded mode only)
+//!   VASYA_LINKEDIN_TOKEN its bearer token        (LINKEDIN_AUTOMATION_TOKEN of the service, 24+ characters)
 //!   VASYA_CORS_ORIGIN    allowed browser origin  (optional, e.g. https://vasya.marketmaker.cc)
 
 use std::sync::Arc;
@@ -122,6 +124,24 @@ async fn main() -> Result<()> {
         }
     }
 
+    // Optional LinkedIn accounts through the separate linkedin-automation service.
+    if let (Ok(url), Ok(token)) = (
+        std::env::var("VASYA_LINKEDIN_URL"),
+        std::env::var("VASYA_LINKEDIN_TOKEN"),
+    ) {
+        if token.len() < 24 {
+            tracing::error!("VASYA_LINKEDIN_TOKEN must be at least 24 characters; LinkedIn stays off");
+        } else {
+            match vasya_channel_linkedin::service::HttpService::new(&url, &token) {
+                Ok(service) => {
+                    options.linkedin = Some(service);
+                    tracing::warn!("LinkedIn enabled: automation breaks LinkedIn's terms and an account can be restricted");
+                }
+                Err(e) => tracing::error!("VASYA_LINKEDIN_URL: {e}; LinkedIn stays off"),
+            }
+        }
+    }
+
     let ctx = build_context(manager, options)?;
 
     let loaded = start_existing_sessions(&ctx).await?;
@@ -133,6 +153,10 @@ async fn main() -> Result<()> {
     // without a client being open.
     if let Some(d) = &ctx.discord {
         d.start_all();
+    }
+
+    if let Some(l) = &ctx.linkedin {
+        l.start();
     }
 
     let mut app = build_router(ctx.clone());

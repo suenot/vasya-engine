@@ -29,6 +29,10 @@ pub struct ServerContext {
     /// Concrete email provider (account management); also registered in `providers`.
     #[cfg(feature = "email")]
     pub email: Option<Arc<vasya_channel_email::EmailProvider>>,
+    /// Concrete LinkedIn provider (accounts, sign-in); also registered in `providers`. `None`
+    /// when the linkedin-automation service is not configured.
+    #[cfg(feature = "linkedin")]
+    pub linkedin: Option<Arc<vasya_channel_linkedin::LinkedInProvider>>,
     /// Concrete WhatsApp provider (accounts, imports, webhook); also registered in `providers`.
     #[cfg(feature = "whatsapp")]
     pub whatsapp: Option<Arc<vasya_channel_whatsapp::WhatsAppProvider>>,

@@ -235,6 +235,8 @@ impl ChannelProvider for EmailProvider {
                     title: name.filter(|s| !s.is_empty()).unwrap_or_else(|| id.clone()),
                     username: None,
                     phone: None,
+                    unread: None,
+                    last_message: None,
                 });
             }
         }

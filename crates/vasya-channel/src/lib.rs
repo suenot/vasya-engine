@@ -119,6 +119,13 @@ pub struct Chat {
     /// chat keyed by a hidden `<digits>@lid` id. Absent when unknown or when the id is the number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phone: Option<String>,
+    /// Unread messages, when the provider's chat list tells it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread: Option<u32>,
+    /// The newest message, when the provider's chat list carries it: a client then needs no
+    /// history request per chat to draw its list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<Message>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
@@ -205,6 +212,10 @@ pub enum ProviderError {
     NotFound(String),
     #[error("{0}")]
     Forbidden(String),
+    /// The messenger or the program behind the provider failed. The text is written for the person
+    /// and is passed on to the client.
+    #[error("{0}")]
+    Upstream(String),
     #[error("provider error: {0}")]
     Other(String),
 }

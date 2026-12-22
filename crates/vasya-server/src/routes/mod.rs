@@ -27,6 +27,8 @@ pub mod email;
 pub mod events;
 pub mod folders;
 pub mod graphql_http;
+#[cfg(feature = "linkedin")]
+pub mod linkedin;
 pub mod media;
 pub mod messages;
 pub mod search;
@@ -318,6 +320,15 @@ pub fn api_router(ctx: Arc<ServerContext>) -> Router {
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route("/email/accounts/{acc}", delete(email::delete_account));
+
+    #[cfg(feature = "linkedin")]
+    let protected = protected
+        .route(
+            "/linkedin/accounts",
+            get(linkedin::list_accounts).post(linkedin::add_account),
+        )
+        .route("/linkedin/accounts/{acc}", delete(linkedin::delete_account))
+        .route("/linkedin/accounts/{acc}/login", post(linkedin::sign_in));
 
     #[cfg(feature = "whatsapp")]
     let protected = protected
