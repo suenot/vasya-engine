@@ -497,7 +497,7 @@ async fn finish_login(ctx: &ServerContext, account_id: &str) -> Result<(), ApiEr
     Ok(())
 }
 
-async fn current_user_info(
+pub(crate) async fn current_user_info(
     wrapper: &vasya_core::telegram::client_manager::TelegramClientWrapper,
 ) -> Result<UserInfo, ApiError> {
     let me = wrapper

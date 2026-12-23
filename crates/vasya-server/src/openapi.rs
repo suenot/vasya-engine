@@ -142,7 +142,7 @@ pub async fn openapi_json() -> Json<serde_json::Value> {
                 "required": ["accountId", "password"] } } } },
             "responses": { "200": { "description": "{status: authorized, user}" } } } },
 
-        "/api/v1/accounts": { "get": op("List the caller's telegram accounts", "accounts") },
+        "/api/v1/accounts": { "get": op("List the caller's telegram accounts [{accountId, connected, phone, userId?, firstName?, lastName?, username?}]; who the account is comes only while it is connected", "accounts") },
         "/api/v1/accounts/{acc}": { "delete": op("Logout: disconnect, delete the session and release ownership", "accounts") },
         "/api/v1/accounts/{acc}/avatar": { "get": op("Own profile photo (image bytes)", "accounts") },
 
@@ -209,6 +209,10 @@ pub async fn openapi_json() -> Json<serde_json::Value> {
         "/api/v1/accounts/{acc}/chats/{chat_id}/messages/{message_id}/press": { "post": { "summary": "Press an inline button of a bot's message, by {text} or by {row, column} from 0 (scope messages:send). Returns {answered, message?, alert, url?}; answered is false when the bot got the press but did not confirm it in time", "tags": ["messages"],
             "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "properties": { "text": { "type": "string" }, "row": { "type": "integer", "minimum": 0 }, "column": { "type": "integer", "minimum": 0 } } } } } },
             "responses": { "200": { "description": "{answered, message?, alert, url?}" }, "404": { "description": "No such message or button" } } } },
+        "/api/v1/ui/rail": {
+            "get": op("Human session only. The caller's left rail {revision, layout[], pageHints}: the order of accounts and agent pages and their folders. Revision 0: nothing saved yet", "ui"),
+            "put": op("Human session only. Save the rail {layout: [{kind: account, id} | {kind: folder, id, name, color, open, accounts[]}], pageHints}; returns it with the new revision. The caller's open apps get the SSE event rail:changed {revision}", "ui")
+        },
         "/api/v1/translation/settings": {
             "get": op("Human session only. Translation settings {base_url, model, api_key_set}; credentials are never returned", "translation"),
             "put": { "summary": "Human session only. Save encrypted per-user provider settings. Omit api_key to preserve; empty string clears",

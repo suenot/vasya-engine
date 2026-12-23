@@ -19,6 +19,7 @@ use crate::agent_keys::AgentIdentity;
 use crate::auth::{UserId, LOCAL_USER_ID};
 use crate::context::ServerContext;
 use crate::error::ApiError;
+use crate::routes::rail;
 
 #[derive(Deserialize)]
 pub struct EventsQuery {
@@ -61,6 +62,21 @@ pub async fn sse_events(
                         return Some(Ok(SseEvent::default().event("native:resync").data("{}")))
                     }
                 };
+
+                // The rail layout belongs to a user, not to an account: that user's
+                // own apps hear about it, agent keys and account filters do not.
+                if event.name == rail::EVENT {
+                    let owner = event.payload.get("userId").and_then(|v| v.as_str());
+                    if agent.is_some() || want.is_some() || owner != Some(user_id.as_str()) {
+                        return None;
+                    }
+                    let revision = serde_json::json!({ "revision": event.payload["revision"] });
+                    let sse = SseEvent::default()
+                        .event(event.name)
+                        .json_data(revision)
+                        .ok()?;
+                    return Some(Ok(sse));
+                }
 
                 let account = event
                     .payload
@@ -105,7 +121,10 @@ pub async fn sse_events(
                         object.insert("provider".into(), "telegram".into());
                     }
                 }
-                let sse = SseEvent::default().event(event.name).json_data(payload).ok()?;
+                let sse = SseEvent::default()
+                    .event(event.name)
+                    .json_data(payload)
+                    .ok()?;
                 Some(Ok(sse))
             }
         })

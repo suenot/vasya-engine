@@ -19,11 +19,11 @@ dependency pinned to a tag. Fix a bug here once and every client gets it.
 
 ```toml
 [dependencies]
-vasya-core = { git = "https://github.com/suenot/vasya-engine", tag = "v0.20.0" }
+vasya-core = { git = "https://github.com/suenot/vasya-engine", tag = "v0.21.0" }
 
 [patch.crates-io]
-grammers-session = { git = "https://github.com/suenot/vasya-engine", tag = "v0.20.0" }
-grammers-mtsender = { git = "https://github.com/suenot/vasya-engine", tag = "v0.20.0" }
+grammers-session = { git = "https://github.com/suenot/vasya-engine", tag = "v0.21.0" }
+grammers-mtsender = { git = "https://github.com/suenot/vasya-engine", tag = "v0.21.0" }
 ```
 
 Both patches are required: the engine ships fixed copies of these two grammers
@@ -103,6 +103,17 @@ GET    /api/v1/providers/linkedin/accounts/{acc}/chats   # then the generic hist
 - Text only. An attachment is shown by kind and name, without its contents. Reading does not mark a conversation as read on LinkedIn.
 - When LinkedIn does not confirm a message, sending answers 502 and says that it may have been sent. It is never repeated: check the conversation first.
 - Live messages arrive on `/events` as `linkedin:new-message`.
+
+## The app's left rail
+
+The order of accounts and agent pages in the app's left rail, and the folders they are grouped into, are kept per user on the server, so every browser and device shows the same rail. Human sessions only.
+
+```sh
+GET /api/v1/ui/rail   # {"revision": 3, "layout": [...], "pageHints": {...}}; revision 0: nothing saved yet
+PUT /api/v1/ui/rail   # {"layout": [...], "pageHints": {...}}: the whole rail, the last save wins
+```
+
+A layout entry is `{"kind": "account", "id"}` or `{"kind": "folder", "id", "name", "color", "open", "accounts": []}`. After a save the user's open apps get the event `rail:changed` with the new `revision` on `/events`. The file is `ui-state/<user>/rail.json` in the data directory.
 
 ## Check
 

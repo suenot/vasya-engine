@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-23
+
+### Added
+- **The app's left rail is kept on the server.** `GET` and `PUT /api/v1/ui/rail` hold the order of accounts and agent pages and their folders, one rail per user, so groups made in one browser are there in every other one. Open apps hear about a save through the event `rail:changed`. Human sessions only; an app that does not call it works as before.
+- **`GET /api/v1/accounts` says who a connected Telegram account is**: `userId`, `firstName`, `lastName`, `username`, and `phone` also after a restart. A browser that did not take part in the sign-in can now show the account. The same fields are in GraphQL `accounts`. The first listing after a start asks Telegram and can take up to 5 seconds. vasya-server 0.10.0.
+
 ## [0.20.0] - 2026-12-23
 
 ### Added

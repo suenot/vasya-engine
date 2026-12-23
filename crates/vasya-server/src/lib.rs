@@ -368,6 +368,8 @@ pub fn build_context(
         chat_cache: tokio::sync::RwLock::new(Default::default()),
         chat_cache_at: tokio::sync::RwLock::new(Default::default()),
         chat_load_locks: tokio::sync::Mutex::new(Default::default()),
+        profiles: tokio::sync::Mutex::new(Default::default()),
+        rail_lock: tokio::sync::Mutex::new(()),
         pending_logins: tokio::sync::Mutex::new(Default::default()),
         pending_passwords: tokio::sync::Mutex::new(Default::default()),
         qr_locks: tokio::sync::Mutex::new(Default::default()),
@@ -715,6 +717,121 @@ mod tests {
         assert_eq!(body_json(res).await["profiles"].as_array().unwrap().len(), 1);
         let res = app.clone().oneshot(Request::delete("/api/v1/translation/profiles/nope").header("Authorization", "Bearer tok").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn the_rail_layout_is_kept_per_user_and_announced_to_open_apps() {
+        let (_dir, app) = test_app("tok");
+        let call = |method: &'static str, token: String, body: String| {
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri("/api/v1/ui/rail")
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let tok = || "tok".to_string();
+
+        let empty = call("GET", tok(), String::new()).await;
+        assert_eq!(empty.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(empty).await,
+            serde_json::json!({"revision": 0, "layout": [], "pageHints": {}})
+        );
+
+        let events = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/events")
+                    .header("authorization", "Bearer tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut events = events.into_body();
+
+        let (_, agent) = create_agent_key(&app, &["accounts:read", "events:read"]).await;
+        let agent_events = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/events")
+                    .header("authorization", format!("Bearer {agent}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(agent_events.status(), StatusCode::OK);
+        let mut agent_events = agent_events.into_body();
+
+        let rail = serde_json::json!({
+            "layout": [
+                {"kind": "folder", "id": "f1", "name": "Work", "color": "green", "open": true, "accounts": ["a", "page:p"]},
+                {"kind": "account", "id": "b"}
+            ],
+            "pageHints": {"page:p": "a"}
+        });
+        let mut saved = rail.clone();
+        saved["revision"] = 1.into();
+        // The same layout again is not a new revision.
+        for _ in 0..2 {
+            let res = call("PUT", tok(), rail.to_string()).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(body_json(res).await, saved);
+        }
+        assert_eq!(
+            body_json(call("GET", tok(), String::new()).await).await,
+            saved
+        );
+
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), events.frame())
+            .await
+            .expect("an open app hears about the save")
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        let frame = String::from_utf8(frame.to_vec()).unwrap();
+        assert!(frame.contains("event: rail:changed"), "{frame}");
+        assert!(frame.contains(r#"{"revision":1}"#), "{frame}");
+
+        let many: Vec<_> = (0..1001)
+            .map(|i| serde_json::json!({"kind": "account", "id": i.to_string()}))
+            .collect();
+        for bad in [
+            serde_json::json!({"layout": [{"kind": "account", "id": ""}]}),
+            serde_json::json!({"layout": [{"kind": "account", "id": "x".repeat(257)}]}),
+            serde_json::json!({"layout": many}),
+        ] {
+            let res = call("PUT", tok(), bad.to_string()).await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        }
+        let huge = serde_json::json!({"layout": [], "pageHints": {"p": "x".repeat(200_000)}});
+        assert_eq!(
+            call("PUT", tok(), huge.to_string()).await.status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        for method in ["GET", "PUT"] {
+            let res = call(method, agent.clone(), rail.to_string()).await;
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        }
+        let heard =
+            tokio::time::timeout(std::time::Duration::from_millis(200), agent_events.frame()).await;
+        assert!(heard.is_err(), "an agent key must not hear about the rail");
+        assert_eq!(
+            body_json(call("GET", tok(), String::new()).await).await,
+            saved
+        );
     }
 
     #[tokio::test]
