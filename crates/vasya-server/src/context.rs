@@ -63,6 +63,10 @@ pub struct ServerContext {
     /// One dialog listing per account at a time. A full listing is ~17 Telegram requests for 1600
     /// chats; several at once (or one per account switch) trip FLOOD_WAIT and stall for minutes.
     pub chat_load_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Who each connected Telegram account is; asked once, kept until sign-out.
+    pub profiles: Mutex<HashMap<String, crate::routes::accounts::Profile>>,
+    /// One writer of rail layouts at a time, so a revision is never reused.
+    pub rail_lock: Mutex<()>,
     /// Pending Telegram login flows (account_id -> token), same lifecycle
     /// as the Tauri AppState fields.
     pub pending_logins: Mutex<HashMap<String, grammers_client::types::LoginToken>>,
@@ -102,11 +106,9 @@ impl ServerContext {
     /// the sink is returned as is.
     pub fn persisting_sink(&self, inner: Arc<dyn EventSink>) -> Arc<dyn EventSink> {
         match &self.store {
-            Some(store) => crate::sync_store::persisting_sink(
-                inner,
-                store.clone(),
-                self.store_refresh.clone(),
-            ),
+            Some(store) => {
+                crate::sync_store::persisting_sink(inner, store.clone(), self.store_refresh.clone())
+            }
             None => inner,
         }
     }

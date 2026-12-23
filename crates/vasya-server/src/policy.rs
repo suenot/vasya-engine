@@ -119,6 +119,11 @@ pub async fn agent_policy(
                 "Translation settings and requests require a human session".into(),
             ))
         }
+        Some(&"ui") => {
+            return Err(ApiError::Forbidden(
+                "The app's layout requires a human session".into(),
+            ))
+        }
         Some(&"graphql") => return Ok(next.run(req).await),
         Some(&"agent-keys") | Some(&"audit") => {
             return Err(ApiError::Forbidden(

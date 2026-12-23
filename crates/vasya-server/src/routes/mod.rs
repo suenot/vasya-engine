@@ -31,6 +31,7 @@ pub mod graphql_http;
 pub mod linkedin;
 pub mod media;
 pub mod messages;
+pub mod rail;
 pub mod search;
 pub mod storage_mode;
 pub mod stt;
@@ -94,6 +95,12 @@ pub fn api_router(ctx: Arc<ServerContext>) -> Router {
         .route(
             "/admin/telegram/credentials",
             put(telegram_creds::put_admin_credentials),
+        )
+        .route(
+            "/ui/rail",
+            get(rail::get_rail)
+                .put(rail::put_rail)
+                .layer(DefaultBodyLimit::max(rail::MAX_BODY)),
         )
         .route(
             "/translation/settings",
