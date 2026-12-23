@@ -3,7 +3,7 @@
 //! Each account is one file `<data_dir>/email/<hash(user)>/<account>.enc`
 //! (ChaCha20-Poly1305 under the profile master key, nonce prefixed, the owner
 //! and account id bound as associated data so a file cannot be moved to
-//! another user or id). The password never leaves this module in clear.
+//! another user or id). The password or token never leaves this module in clear.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
-use vasya_channel_email::{ConfigStore, MailConfig};
+use vasya_channel_email::{AccountInfo, ConfigStore, MailConfig};
 use vasya_core::telegram::master_key::MasterKeyProvider;
 
 pub struct EncryptedStore {
@@ -127,7 +127,7 @@ impl ConfigStore for EncryptedStore {
             .map_err(|_| "invalid account".into())
     }
 
-    fn list(&self, user: &str) -> Result<Vec<(String, String)>, String> {
+    fn list(&self, user: &str) -> Result<Vec<AccountInfo>, String> {
         let entries = match std::fs::read_dir(self.user_dir(user)) {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -140,7 +140,7 @@ impl ConfigStore for EncryptedStore {
                 continue;
             };
             if let Ok(Some(c)) = self.load(user, id) {
-                out.push((id.to_string(), c.email));
+                out.push(AccountInfo::new(id, &c));
             }
         }
         out.sort();

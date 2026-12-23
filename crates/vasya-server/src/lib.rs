@@ -77,6 +77,13 @@ pub struct ServerOptions {
     /// Mail transport override (tests); `None` uses real IMAP/SMTP over TLS.
     #[cfg(feature = "email")]
     pub mail_backend: Option<Arc<dyn vasya_channel_email::MailBackend>>,
+    /// macOS Mail override (tests); `None` uses Mail of this Mac. Embedded mode only.
+    #[cfg(feature = "email")]
+    pub mail_app: Option<vasya_channel_email::MailAppBackend>,
+    /// OAuth client for "Sign in with Google"; `None` turns it off. Embedded mode only: the
+    /// browser comes back to a loopback address.
+    #[cfg(feature = "email")]
+    pub google: Option<Arc<vasya_channel_email::GoogleOAuth>>,
     /// WhatsApp Cloud API transport override (tests); `None` uses graph.facebook.com.
     #[cfg(feature = "whatsapp")]
     pub whatsapp_cloud: Option<Arc<dyn vasya_channel_whatsapp::CloudApi>>,
@@ -114,6 +121,10 @@ impl ServerOptions {
             linkedin: None,
             #[cfg(feature = "email")]
             mail_backend: None,
+            #[cfg(feature = "email")]
+            mail_app: None,
+            #[cfg(feature = "email")]
+            google: None,
             #[cfg(feature = "whatsapp")]
             whatsapp_cloud: None,
             #[cfg(feature = "whatsapp")]
@@ -146,18 +157,31 @@ pub fn build_context(
     let email = {
         // Private/loopback mail hosts are only reachable in the desktop app.
         let allow_local = matches!(options.auth, AuthMode::EmbeddedLocal { .. });
-        let backend = options
-            .mail_backend
+        // Mail of this Mac and the loopback Google sign-in belong to one person, not to the
+        // users of a shared server.
+        let mail_app = options
+            .mail_app
             .clone()
-            .unwrap_or_else(|| Arc::new(vasya_channel_email::ImapSmtpBackend::new(allow_local)));
+            .or_else(vasya_channel_email::MailAppBackend::system)
+            .filter(|_| allow_local);
+        if options.google.is_some() && !allow_local {
+            tracing::error!("Sign in with Google works only with AUTH_MODE=embedded; it stays off");
+        }
+        let google = options.google.clone().filter(|_| allow_local);
+        let backend = options.mail_backend.clone().unwrap_or_else(|| {
+            Arc::new(
+                vasya_channel_email::ImapSmtpBackend::new(allow_local).with_google(google.clone()),
+            )
+        });
         let store = email::EncryptedStore::new(
             options.data_dir.join("email"),
             manager.master_key_provider(),
         );
-        Arc::new(vasya_channel_email::EmailProvider::new(
-            backend,
-            Arc::new(store),
-        ))
+        Arc::new(
+            vasya_channel_email::EmailProvider::new(backend, Arc::new(store))
+                .with_mail_app(mail_app)
+                .with_google(google),
+        )
     };
 
     let events = Arc::new(BroadcastEventSink::new(options.events_capacity));
@@ -2632,6 +2656,8 @@ mod tests {
                 ("GET", "/api/v1/email/accounts", None),
                 ("POST", "/api/v1/email/accounts", Some(account("pw"))),
                 ("DELETE", "/api/v1/email/accounts/x", None),
+                ("GET", "/api/v1/email/mail-app/accounts", None),
+                ("POST", "/api/v1/email/google/sign-in", None),
             ] {
                 let mut r = req(m, p, b);
                 r.headers_mut()
@@ -2639,6 +2665,134 @@ mod tests {
                 let res = app.clone().oneshot(r).await.unwrap();
                 assert_eq!(res.status(), StatusCode::FORBIDDEN, "{m} {p}");
             }
+        }
+
+        /// Mail.app with one account.
+        struct FakeMail;
+        #[async_trait]
+        impl vasya_channel_email::ScriptRunner for FakeMail {
+            async fn run(&self, _: &str, input: String) -> Result<String, String> {
+                let request: serde_json::Value = serde_json::from_str(&input).unwrap();
+                assert_eq!(request["op"], "accounts");
+                Ok(r#"[{"id":"A1","name":"Home","emails":["Me@Example.com"]}]"#.into())
+            }
+        }
+
+        fn app_with(auth: AuthMode) -> (tempfile::TempDir, axum::Router) {
+            let dir = tempfile::tempdir().unwrap();
+            let manager = Arc::new(TelegramClientManager::with_key_provider(
+                dir.path().join("sessions"),
+                1,
+                "hash".into(),
+                Arc::new(vasya_core::telegram::master_key::FileKeyProvider::new(
+                    dir.path().join("master.key"),
+                )),
+            ));
+            let mut options = ServerOptions::new(auth, dir.path().join("data"));
+            options.mail_backend = Some(Arc::new(Fake));
+            options.mail_app = Some(vasya_channel_email::MailAppBackend::new(Arc::new(FakeMail)));
+            options.google = Some(Arc::new(
+                vasya_channel_email::GoogleOAuth::new("client", "client-secret").unwrap(),
+            ));
+            (dir, build_router(build_context(manager, options).unwrap()))
+        }
+
+        #[tokio::test]
+        async fn mail_app_account_is_listed_and_added_once() {
+            let (_dir, app) = app_with(AuthMode::EmbeddedLocal {
+                token: "tok".into(),
+            });
+            let call = |method: &'static str, path: &'static str, body| {
+                let app = app.clone();
+                async move { app.oneshot(req(method, path, body)).await.unwrap() }
+            };
+            let path = "/api/v1/email/mail-app/accounts";
+            let options = body_json(call("GET", "/api/v1/email/options", None).await).await;
+            assert_eq!(options, serde_json::json!({ "mail_app": true, "google": true }));
+            let listed = body_json(call("GET", path, None).await).await;
+            assert_eq!(listed[0]["connected"], false);
+
+            for _ in 0..2 {
+                let res = call("POST", path, Some(serde_json::json!({ "id": "A1" }))).await;
+                assert_eq!(res.status(), StatusCode::OK);
+            }
+            let accounts = body_json(call("GET", "/api/v1/email/accounts", None).await).await;
+            assert_eq!(accounts.as_array().unwrap().len(), 1);
+            assert_eq!(accounts[0]["via"], "mail_app");
+            let listed = body_json(call("GET", path, None).await).await;
+            assert_eq!(listed[0]["connected"], true);
+            let res = call("POST", path, Some(serde_json::json!({ "id": "nope" }))).await;
+            assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        }
+
+        #[tokio::test]
+        async fn google_sign_in_needs_loopback_and_its_page_is_safe() {
+            let (_dir, app) = app_with(AuthMode::EmbeddedLocal {
+                token: "tok".into(),
+            });
+            let start = |host: &'static str| {
+                let mut r = req("POST", "/api/v1/email/google/sign-in", None);
+                r.headers_mut().insert("host", host.parse().unwrap());
+                let app = app.clone();
+                async move { app.oneshot(r).await.unwrap() }
+            };
+            for host in ["vasya.example.com", "vasya.example.com:443", "10.0.0.5:8787"] {
+                assert_eq!(start(host).await.status(), StatusCode::BAD_REQUEST, "{host}");
+            }
+            let started = body_json(start("localhost:8790").await).await;
+            let url = started["url"].as_str().unwrap();
+            assert!(url.contains("127.0.0.1%3A8790%2Fapi%2Fv1%2Femail%2Fgoogle%2Fcallback"));
+            let id = started["id"].as_str().unwrap();
+
+            // The browser has no bearer token.
+            let back = |query: String| {
+                let app = app.clone();
+                async move {
+                    let uri = format!("/api/v1/email/google/callback?{query}");
+                    let r = Request::builder().uri(uri).body(Body::empty()).unwrap();
+                    let res = app.oneshot(r).await.unwrap();
+                    assert_eq!(res.headers()["referrer-policy"], "no-referrer");
+                    let bytes = axum::body::to_bytes(res.into_body(), 65536).await.unwrap();
+                    String::from_utf8(bytes.to_vec()).unwrap()
+                }
+            };
+            let page = back("state=%3Cscript%3E&code=x".into()).await;
+            assert!(page.contains("This sign-in is over") && !page.contains("<script>"));
+            let page = back(format!("state={id}&error=access_denied")).await;
+            assert!(page.contains("Gmail is not connected"));
+            let path = format!("/api/v1/email/google/sign-in/{id}");
+            let res = app.clone().oneshot(req("GET", &path, None)).await.unwrap();
+            assert_eq!(body_json(res).await["status"], "failed");
+        }
+
+        #[tokio::test]
+        async fn a_shared_server_offers_neither_mail_app_nor_google() {
+            let secret = "0123456789abcdef0123456789abcdef";
+            let now = chrono::Utc::now().timestamp() as usize;
+            let token = jsonwebtoken::encode(
+                &jsonwebtoken::Header::default(),
+                &crate::auth::Claims {
+                    sub: "42".into(),
+                    exp: now + 3600,
+                    iat: now,
+                },
+                &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+            )
+            .unwrap();
+            let (_dir, app) = app_with(AuthMode::Jwt {
+                secret: secret.into(),
+            });
+            let page = Request::builder()
+                .uri("/api/v1/email/google/callback?state=x&code=y")
+                .body(Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(page).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "only says that the sign-in is over");
+            let mut r = req("GET", "/api/v1/email/options", None);
+            r.headers_mut()
+                .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+            let options = body_json(app.oneshot(r).await.unwrap()).await;
+            assert_eq!(options, serde_json::json!({ "mail_app": false, "google": false }));
         }
 
         #[test]
@@ -2657,6 +2811,7 @@ mod tests {
                 smtp_port: 465,
                 username: "a".into(),
                 password: "pw".into(),
+                auth: Default::default(),
             };
             let id = uuid::Uuid::new_v4().to_string();
             store.save("alice", &id, &cfg).unwrap();

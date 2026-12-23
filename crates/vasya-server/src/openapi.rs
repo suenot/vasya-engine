@@ -38,6 +38,13 @@ pub async fn openapi_json() -> Json<serde_json::Value> {
             "get": op("List the caller's email accounts; never includes the password (human session only)", "email"),
             "post": op("Add an email account: verifies IMAP and SMTP over TLS, stores the config encrypted per user (human session only)", "email") },
         "/api/v1/email/accounts/{acc}": { "delete": op("Remove the caller's email account (human session only)", "email") },
+        "/api/v1/email/options": { "get": op("Ways to add an email account besides a password that work on this server: {mail_app, google} (human session only)", "email") },
+        "/api/v1/email/mail-app/accounts": {
+            "get": op("List the accounts of macOS Mail on the computer of the server; macOS asks its owner to allow it the first time (embedded mode, human session only)", "email"),
+            "post": op("Add an account of macOS Mail by its id: {id}. Mail keeps the sign-in, Vasya stores no password (embedded mode, human session only)", "email") },
+        "/api/v1/email/google/sign-in": { "post": op("Begin 'Sign in with Google' for Gmail: returns {id, url}, open the url in a browser on the computer of the server (embedded mode, human session only)", "email") },
+        "/api/v1/email/google/sign-in/{id}": { "get": op("State of a Google sign-in: waiting, done (with account_id and email) or failed (with error) (human session only)", "email") },
+        "/api/v1/email/google/callback": { "get": op("Google sends the browser here after the sign-in (public, one-time state)", "email") },
         "/api/v1/linkedin/accounts": {
             "get": op("List the LinkedIn accounts of the linkedin-automation service with their status: signing_in, starting, ready, signed_out or error (human session only)", "linkedin"),
             "post": op("Open a LinkedIn sign-in window on the computer where the service runs, for a new account; answers at once with its id (human session only)", "linkedin") },
