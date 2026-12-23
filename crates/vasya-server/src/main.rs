@@ -11,6 +11,8 @@
 //!   VASYA_LOCAL_TOKEN    bearer token            (embedded mode; generated+printed if unset)
 //!   VASYA_LINKEDIN_URL   linkedin-automation     (optional, e.g. http://127.0.0.1:8793; embedded mode only)
 //!   VASYA_LINKEDIN_TOKEN its bearer token        (LINKEDIN_AUTOMATION_TOKEN of the service, 24+ characters)
+//!   VASYA_GOOGLE_CLIENT_ID      "Sign in with Google" for Gmail: OAuth client of type Desktop app
+//!   VASYA_GOOGLE_CLIENT_SECRET  its secret       (optional, both or none; embedded mode only)
 //!   VASYA_CORS_ORIGIN    allowed browser origin  (optional, e.g. https://vasya.marketmaker.cc)
 
 use std::sync::Arc;
@@ -141,6 +143,8 @@ async fn main() -> Result<()> {
             }
         }
     }
+
+    options.google = vasya_channel_email::GoogleOAuth::from_env().map(Arc::new);
 
     let ctx = build_context(manager, options)?;
 

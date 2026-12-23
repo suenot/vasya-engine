@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-23
+
+### Added
+- **Mail accounts from macOS Mail.** An account already set up in Mail is added without a password: Mail keeps the sign-in, and Vasya reads and sends through Mail itself. `GET /api/v1/email/mail-app/accounts` lists the accounts, `POST` with `{id}` adds one. macOS asks once to allow it. Only with `AUTH_MODE=embedded` on that Mac. A letter goes out up to about a minute after Mail accepts it; an account without an outgoing server in Mail gets an error instead of a letter stuck in Drafts.
+- **"Sign in with Google" for Gmail.** `POST /api/v1/email/google/sign-in` returns the Google page to open; Google then sends the browser back to `127.0.0.1` and the account appears, with no app password. Needs your own OAuth client in `VASYA_GOOGLE_CLIENT_ID` and `VASYA_GOOGLE_CLIENT_SECRET` (steps in the README) and `AUTH_MODE=embedded`. Checked against a stand-in for Google, not yet with a live account.
+- `GET /api/v1/email/options` says which of the two work on this server, and accounts carry `via` (`password`, `google`, `mail_app`). vasya-server 0.9.0.
+
+### Changed
+- A mail server that fails while reading or sending answers 502 with the reason, not "Internal server error".
+- For code that uses `vasya-channel-email`: `MailConfig` has the new field `auth` (stored accounts load as before), and `ConfigStore::list` returns `AccountInfo`.
+
 ## [0.19.0] - 2026-12-22
 
 ### Added

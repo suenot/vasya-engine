@@ -3,7 +3,7 @@
 The single source of truth for the Vasya messenger engine, shared by every client:
 
 - `crates/vasya-channel`: provider-neutral `ChannelProvider` trait, `Capabilities`, normalized chat/message types and the `ProviderRegistry` (enable/disable at runtime, sessions kept).
-- `crates/vasya-channel-email`: IMAP + SMTP provider.
+- `crates/vasya-channel-email`: email over IMAP + SMTP with a password or a Google sign-in, or through macOS Mail.
 - `crates/vasya-channel-whatsapp`: WhatsApp provider (chat export import, Cloud API, personal accounts through the `sidecars/whatsapp-personal` program).
 - `crates/vasya-channel-discord`: Discord bot provider on the `twilight` libraries: server channels as chats, history, send, live messages, and a list of messages that wait for an answer.
 - `crates/vasya-channel-linkedin`: LinkedIn messages through the separate [linkedin-automation](https://github.com/suenot/linkedin-automation) service: chats, history, text, live messages.
@@ -19,11 +19,11 @@ dependency pinned to a tag. Fix a bug here once and every client gets it.
 
 ```toml
 [dependencies]
-vasya-core = { git = "https://github.com/suenot/vasya-engine", tag = "v0.19.0" }
+vasya-core = { git = "https://github.com/suenot/vasya-engine", tag = "v0.20.0" }
 
 [patch.crates-io]
-grammers-session = { git = "https://github.com/suenot/vasya-engine", tag = "v0.19.0" }
-grammers-mtsender = { git = "https://github.com/suenot/vasya-engine", tag = "v0.19.0" }
+grammers-session = { git = "https://github.com/suenot/vasya-engine", tag = "v0.20.0" }
+grammers-mtsender = { git = "https://github.com/suenot/vasya-engine", tag = "v0.20.0" }
 ```
 
 Both patches are required: the engine ships fixed copies of these two grammers
@@ -43,6 +43,42 @@ GET  /api/v1/providers/discord/accounts/{acc}/chats                   # then the
 ```
 
 A message waits for an answer when it is a DM to the bot, mentions it, replies to it, or is a question in a watched channel, and the bot has not written in that channel since. The list is built from the live gateway and starts empty after a restart. Live messages arrive on `/events` as `discord:new-message`. The `discord` cargo feature is on by default.
+
+## Email
+
+An account is added in one of three ways. All of them give the same chats, history and sending through `/api/v1/providers/email/...`, and each account in `GET /api/v1/email/accounts` says how it was added (`via`: `password`, `google` or `mail_app`).
+
+**Password.** `POST /api/v1/email/accounts` with the IMAP and SMTP servers. TLS only. Gmail needs an app password here.
+
+**macOS Mail.** Accounts already set up in Mail are used through Mail itself: Mail keeps the sign-in, Vasya stores only the address and the id of the account.
+
+```
+GET  /api/v1/email/options             # {"mail_app": true, "google": false}: what works on this server
+GET  /api/v1/email/mail-app/accounts   # accounts set up in Mail
+POST /api/v1/email/mail-app/accounts   # {"id": "..."} adds one
+```
+
+- Only with `AUTH_MODE=embedded` on the Mac where Mail is set up. The first call makes macOS ask whether Vasya may control Mail; a refusal is changed in System Settings > Privacy & Security > Automation. The question can come back after an update of a build that is not signed.
+- Mail has to run; macOS opens it when needed. Reading does not mark letters as read.
+- Mail queues a letter and sends it by itself, up to about a minute later. An account without an outgoing server in Mail can read but not send, and says so.
+
+**Google.** "Sign in with Google" for Gmail, without an app password. It needs your own OAuth client:
+
+1. In [Google Cloud Console](https://console.cloud.google.com/) create a project, enable the Gmail API and set up the OAuth consent screen (user type External) with the scope `https://mail.google.com/`.
+2. Publish the app ("In production"). While it is in "Testing", Google ends every sign-in after 7 days. An app that Google has not verified shows a warning page and is limited to 100 users.
+3. Create an OAuth client of type **Desktop app** and give it to the server:
+
+```
+VASYA_GOOGLE_CLIENT_ID=<client id>
+VASYA_GOOGLE_CLIENT_SECRET=<client secret>
+```
+
+```
+POST /api/v1/email/google/sign-in        # {"id", "url"}: open the url in a browser on the same computer
+GET  /api/v1/email/google/sign-in/{id}   # {"status": "waiting" | "done" | "failed", ...}
+```
+
+Only with `AUTH_MODE=embedded`: Google sends the browser back to `127.0.0.1`. The refresh token is stored encrypted like a password and never returned. Checked against a stand-in for Google, not yet with a live account.
 
 ## LinkedIn
 

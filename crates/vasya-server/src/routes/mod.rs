@@ -319,7 +319,16 @@ pub fn api_router(ctx: Arc<ServerContext>) -> Router {
                 .post(email::add_account)
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
-        .route("/email/accounts/{acc}", delete(email::delete_account));
+        .route("/email/accounts/{acc}", delete(email::delete_account))
+        .route("/email/options", get(email::options))
+        .route(
+            "/email/mail-app/accounts",
+            get(email::mail_app_accounts)
+                .post(email::add_mail_app)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route("/email/google/sign-in", post(email::google_start))
+        .route("/email/google/sign-in/{id}", get(email::google_state));
 
     #[cfg(feature = "linkedin")]
     let protected = protected
@@ -388,6 +397,12 @@ pub fn api_router(ctx: Arc<ServerContext>) -> Router {
         .route("/graphql/sdl", get(graphql_http::graphql_sdl))
         // Subscriptions: auth happens on connection_init, not headers
         .route("/graphql/ws", get(graphql_http::graphql_ws));
+
+    // Google sends the owner's browser back here; the one-time `state` authenticates it.
+    #[cfg(feature = "email")]
+    {
+        public = public.route("/email/google/callback", get(email::google_callback));
+    }
 
     // The Cloud API webhook is called by Meta, not by a signed-in user: it
     // authenticates by HMAC signature (POST) and verify token (GET) instead.

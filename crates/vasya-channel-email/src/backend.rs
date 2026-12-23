@@ -10,7 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use lettre::message::Mailbox;
-use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use tokio::net::TcpStream;
@@ -18,7 +18,9 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
 
-use crate::{address_is_forbidden, Envelope, MailBackend, MailConfig, RawMail};
+use crate::{
+    address_is_forbidden, Envelope, GoogleOAuth, MailAuth, MailBackend, MailConfig, RawMail,
+};
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(20);
 const OP_TIMEOUT: Duration = Duration::from_secs(90);
@@ -31,6 +33,23 @@ pub struct ImapSmtpBackend {
     /// Accept loopback/private hosts (embedded desktop mode only).
     allow_local: bool,
     tls: TlsConnector,
+    /// Turns the refresh token of a Google account into access tokens.
+    google: Option<Arc<GoogleOAuth>>,
+}
+
+/// SASL XOAUTH2: the token goes in the first answer. A second question means the server refused
+/// it and wants an empty answer before it says so.
+struct XOAuth2(Option<String>);
+impl XOAuth2 {
+    fn new(user: &str, token: &str) -> Self {
+        Self(Some(format!("user={user}\x01auth=Bearer {token}\x01\x01")))
+    }
+}
+impl async_imap::Authenticator for XOAuth2 {
+    type Response = String;
+    fn process(&mut self, _challenge: &[u8]) -> String {
+        self.0.take().unwrap_or_default()
+    }
 }
 
 impl ImapSmtpBackend {
@@ -43,7 +62,25 @@ impl ImapSmtpBackend {
         Self {
             allow_local,
             tls: TlsConnector::from(Arc::new(config)),
+            google: None,
         }
+    }
+
+    pub fn with_google(mut self, google: Option<Arc<GoogleOAuth>>) -> Self {
+        self.google = google;
+        self
+    }
+
+    /// The access token of a Google account; `None` for a password account.
+    async fn token(&self, c: &MailConfig) -> Result<Option<String>, String> {
+        let MailAuth::Google { refresh_token } = &c.auth else {
+            return Ok(None);
+        };
+        let google = self
+            .google
+            .as_ref()
+            .ok_or("Google sign-in is not set up on this server")?;
+        google.access_token(refresh_token).await.map(Some)
     }
 
     /// Resolve `host` and keep only addresses the guard allows.
@@ -84,6 +121,7 @@ impl ImapSmtpBackend {
     }
 
     async fn imap(&self, c: &MailConfig) -> Result<async_imap::Session<Tls13>, String> {
+        let token = self.token(c).await?;
         let (tcp, _) = self.tcp(&c.imap_host, c.imap_port).await?;
         let client = if c.imap_port == 993 {
             let mut client = async_imap::Client::new(self.wrap(&c.imap_host, tcp).await?);
@@ -102,16 +140,29 @@ impl ImapSmtpBackend {
             .map_err(|_| "server refused STARTTLS (TLS is required)".to_string())?;
             async_imap::Client::new(self.wrap(&c.imap_host, plain.into_inner()).await?)
         };
-        tokio::time::timeout(STEP_TIMEOUT, client.login(&c.username, &c.password))
+        let login = async {
+            match token {
+                Some(t) => {
+                    let sasl = XOAuth2::new(&c.username, &t);
+                    client.authenticate("XOAUTH2", sasl).await
+                }
+                None => client.login(&c.username, &c.password).await,
+            }
+        };
+        tokio::time::timeout(STEP_TIMEOUT, login)
             .await
             .map_err(|_| "IMAP login timed out".to_string())?
-            .map_err(|_| "IMAP login failed".to_string())
+            .map_err(|_| match c.auth {
+                MailAuth::Google { .. } => "Google refused access to this mailbox over IMAP".into(),
+                _ => "IMAP login failed".to_string(),
+            })
     }
 
     fn smtp(
         &self,
         c: &MailConfig,
         ip: IpAddr,
+        token: Option<String>,
     ) -> Result<AsyncSmtpTransport<Tokio1Executor>, String> {
         let params =
             TlsParameters::new(c.smtp_host.clone()).map_err(|_| "invalid SMTP host".to_string())?;
@@ -120,19 +171,23 @@ impl ImapSmtpBackend {
         } else {
             Tls::Required(params)
         };
-        Ok(
-            AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(ip.to_string())
-                .port(c.smtp_port)
-                .tls(tls)
-                .credentials(Credentials::new(c.username.clone(), c.password.clone()))
-                .timeout(Some(STEP_TIMEOUT))
-                .build(),
-        )
+        let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(ip.to_string())
+            .port(c.smtp_port)
+            .tls(tls)
+            .timeout(Some(STEP_TIMEOUT));
+        if token.is_some() {
+            builder = builder.authentication(vec![Mechanism::Xoauth2]);
+        }
+        let secret = token.unwrap_or_else(|| c.password.clone());
+        Ok(builder
+            .credentials(Credentials::new(c.username.clone(), secret))
+            .build())
     }
 
     async fn smtp_for(&self, c: &MailConfig) -> Result<AsyncSmtpTransport<Tokio1Executor>, String> {
+        let token = self.token(c).await?;
         let addrs = self.resolve(&c.smtp_host, c.smtp_port).await?;
-        self.smtp(c, addrs[0].ip())
+        self.smtp(c, addrs[0].ip(), token)
     }
 }
 
@@ -315,5 +370,58 @@ impl MailBackend for ImapSmtpBackend {
         })
         .await
         .map_err(|_| "mail server did not answer in time".to_string())?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    /// Gmail answers a bad token with a second question and reports the failure only after an
+    /// empty answer to it.
+    #[tokio::test]
+    async fn xoauth2_sends_the_token_and_ends_a_refusal() {
+        for accepted in [true, false] {
+            let (ours, theirs) = tokio::io::duplex(4096);
+            let server = tokio::spawn(async move {
+                let mut io = BufReader::new(theirs);
+                let mut line = String::new();
+                io.read_line(&mut line).await.unwrap();
+                let tag = line
+                    .strip_suffix(" AUTHENTICATE XOAUTH2\r\n")
+                    .unwrap()
+                    .to_string();
+                io.write_all(b"+ \r\n").await.unwrap();
+                line.clear();
+                io.read_line(&mut line).await.unwrap();
+                let sent = base64::engine::general_purpose::STANDARD
+                    .decode(line.trim_end())
+                    .unwrap();
+                assert_eq!(sent, b"user=me@gmail.com\x01auth=Bearer tok\x01\x01");
+                if accepted {
+                    io.write_all(format!("{tag} OK done\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                    return;
+                }
+                io.write_all(b"+ e30=\r\n").await.unwrap();
+                line.clear();
+                io.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "\r\n");
+                io.write_all(format!("{tag} NO refused\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            });
+            let client = async_imap::Client::new(ours);
+            let sasl = XOAuth2::new("me@gmail.com", "tok");
+            let login = client.authenticate("XOAUTH2", sasl);
+            let result = tokio::time::timeout(Duration::from_secs(5), login)
+                .await
+                .unwrap();
+            assert_eq!(result.is_ok(), accepted);
+            server.await.unwrap();
+        }
     }
 }
