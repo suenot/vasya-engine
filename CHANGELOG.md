@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-24
+
+### Added
+- **YouTube comments.** New provider `youtube`, a client of the separate [youtube-automation](https://github.com/suenot/youtube-automation) service (0.3.0 or newer), which works in a signed-in browser on your computer. A comment under your video with its replies is one chat; history, sending a reply and live updates (`youtube:new-message`) use the generic provider routes; `/api/v1/youtube/accounts` lists channels, opens the sign-in window and removes a channel (human session only). Off until `VASYA_YOUTUBE_URL` and `VASYA_YOUTUBE_TOKEN` are set, and only with `AUTH_MODE=embedded`. Automation breaks YouTube's terms and an account can be restricted. The service has read a real channel; sending was checked only against an invented page. vasya-server 0.16.0.
+- **Capability `public`.** A provider with it publishes what is sent for everyone to read. `POST …/messages` of such a provider answers 400 and sends nothing unless the body has `"public": true`, so a client or an agent that does not know about it cannot publish by mistake. Only `youtube` has it.
+
+### Changed
+- A message of a social network has the time its service tells (`created_at`); the time in the id is used when there is none. LinkedIn, X, Instagram, Pinterest, TikTok and Threads put the same time in both.
+
 ## [0.26.0] - 2026-12-24
 
 ### Added

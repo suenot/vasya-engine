@@ -16,7 +16,9 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use vasya_channel::{AccountId, Caller, ChatId, Outgoing, Page, ProviderError, RegistryError};
+use vasya_channel::{
+    AccountId, Caller, Capabilities, ChatId, Outgoing, Page, ProviderError, RegistryError,
+};
 
 use crate::{auth::UserId, context::ServerContext, error::ApiError};
 
@@ -123,6 +125,9 @@ pub async fn history(
 #[derive(Deserialize)]
 pub struct SendRequest {
     text: String,
+    /// The sender knows that everyone will be able to read this.
+    #[serde(default)]
+    public: bool,
 }
 pub async fn send(
     State(ctx): State<Arc<ServerContext>>,
@@ -131,6 +136,11 @@ pub async fn send(
     Json(req): Json<SendRequest>,
 ) -> Result<Json<vasya_channel::Message>, ApiError> {
     let p = ctx.providers.get(&id).map_err(registry_error)?;
+    if p.capabilities().contains(Capabilities::PUBLIC) && !req.public {
+        return Err(ApiError::BadRequest(format!(
+            "What is sent to {id} is published for everyone to read. Send it again with \"public\": true if that is what the person wants."
+        )));
+    }
     p.send(
         &Caller::new(user.0),
         &AccountId(acc),

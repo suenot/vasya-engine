@@ -2245,6 +2245,24 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_public_reply_goes_out_only_when_the_sender_says_it_is_public() {
+            let (_dir, ctx) = context(embedded(), vec![service("youtube").await, service("x").await]);
+            let app = build_router(ctx);
+            let path = "/api/v1/providers/youtube/accounts/youtube-1/chats/2-a/messages";
+            for body in [json!({ "text": "Hi" }), json!({ "text": "Hi", "public": false })] {
+                let (status, body) = call(&app, "tok", "POST", path, body).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert!(body["error"].as_str().unwrap().contains("published for everyone"), "{body}");
+            }
+            // The stand-in leaves every send unconfirmed, so this answer means that the text reached it.
+            let (status, _) = call(&app, "tok", "POST", path, json!({ "text": "Hi", "public": true })).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            let (_, list) = call(&app, "tok", "GET", "/api/v1/providers", serde_json::Value::Null).await;
+            let public = |id: &str| list.as_array().unwrap().iter().find(|p| p["id"] == id).unwrap()["capabilities"].to_string().contains("public");
+            assert!(public("youtube") && !public("x"), "{list}");
+        }
+
+        #[tokio::test]
         async fn each_network_announces_messages_under_its_own_name() {
             let (_dir, ctx) = context(embedded(), every_service().await);
             let mut bus = ctx.events.subscribe();

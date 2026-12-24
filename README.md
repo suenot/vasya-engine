@@ -6,7 +6,7 @@ The single source of truth for the Vasya messenger engine, shared by every clien
 - `crates/vasya-channel-email`: email over IMAP + SMTP with a password or a Google sign-in, or through macOS Mail.
 - `crates/vasya-channel-whatsapp`: WhatsApp provider (chat export import, Cloud API, personal accounts through the `sidecars/whatsapp-personal` program).
 - `crates/vasya-channel-discord`: Discord bot provider on the `twilight` libraries: server channels as chats, history, send, live messages, and a list of messages that wait for an answer.
-- `crates/vasya-channel-automation`: messages of LinkedIn, X, Instagram, Pinterest, TikTok and Threads through [their separate services](#social-networks): chats, history, text, live messages. The services share one HTTP API; a new network is one row in the table `NETWORKS`.
+- `crates/vasya-channel-automation`: messages of LinkedIn, X, Instagram, Pinterest, TikTok and Threads, and comments of YouTube, through [their separate services](#social-networks): chats, history, text, live messages. The services share one HTTP API; a new network is one row in the table `NETWORKS`.
 - `crates/vasya-core`: Tauri-free Telegram engine (grammers): sessions, updates, media, STT, translation.
 - `crates/vasya-server`: REST / GraphQL / SSE API over the core (library and standalone binary). Hosts the Telegram `ChannelProvider` adapter and `/api/v1/providers` (list, accounts, admin-only enable/disable, saved in `providers.json`).
 - `vendor/grammers-session`: patched grammers-session (channel-id range; plain private messages stay in the private chat).
@@ -82,7 +82,7 @@ Only with `AUTH_MODE=embedded`: Google sends the browser back to `127.0.0.1`. Th
 
 ## Social networks
 
-LinkedIn, X, Instagram, Pinterest, TikTok and Threads have no messaging API for personal accounts, so the work is done by a separate program for each of them: [linkedin-automation](https://github.com/suenot/linkedin-automation), [x-automation](https://github.com/suenot/x-automation), [instagram-automation](https://github.com/suenot/instagram-automation), [pinterest-automation](https://github.com/suenot/pinterest-automation), [tiktok-automation](https://github.com/suenot/tiktok-automation) and [threads-automation](https://github.com/suenot/threads-automation). The program keeps a signed-in browser on your computer, and this server is its client. **Automation breaks the terms of these networks and the account can be restricted.** Each network is off until you configure it:
+LinkedIn, X, Instagram, Pinterest, TikTok and Threads have no messaging API for personal accounts, so the work is done by a separate program for each of them: [linkedin-automation](https://github.com/suenot/linkedin-automation), [x-automation](https://github.com/suenot/x-automation), [instagram-automation](https://github.com/suenot/instagram-automation), [pinterest-automation](https://github.com/suenot/pinterest-automation), [tiktok-automation](https://github.com/suenot/tiktok-automation) and [threads-automation](https://github.com/suenot/threads-automation). [youtube-automation](https://github.com/suenot/youtube-automation) does the same for the comments under the videos of your YouTube channel. The program keeps a signed-in browser on your computer, and this server is its client. **Automation breaks the terms of these networks and the account can be restricted.** Each network is off until you configure it:
 
 ```sh
 VASYA_LINKEDIN_URL=http://127.0.0.1:8794   # loopback only
@@ -97,9 +97,11 @@ VASYA_TIKTOK_URL=http://127.0.0.1:8801
 VASYA_TIKTOK_TOKEN=<TIKTOK_AUTOMATION_TOKEN of the service, 24+ characters>
 VASYA_THREADS_URL=http://127.0.0.1:8798
 VASYA_THREADS_TOKEN=<THREADS_AUTOMATION_TOKEN of the service, 24+ characters>
+VASYA_YOUTUBE_URL=http://127.0.0.1:8803
+VASYA_YOUTUBE_TOKEN=<YOUTUBE_AUTOMATION_TOKEN of the service, 24+ characters>
 ```
 
-The routes are the same for all; `{network}` is `linkedin`, `x`, `instagram`, `pinterest`, `tiktok` or `threads`:
+The routes are the same for all; `{network}` is `linkedin`, `x`, `instagram`, `pinterest`, `tiktok`, `threads` or `youtube`:
 
 ```sh
 GET    /api/v1/{network}/accounts              # status: signing_in, starting, ready, signed_out, error
@@ -114,7 +116,9 @@ GET    /api/v1/providers/{network}/accounts/{acc}/chats   # then the generic his
 - The chat list holds at most the 100 newest conversations, each with `unread` and `last_message`.
 - Text only. An attachment is shown by kind and name, without its contents.
 - Reading leaves a conversation unread on LinkedIn, Instagram, Threads and TikTok; on TikTok, sending a message marks the conversation as read. On X, reading a conversation marks it as read there. On Pinterest this is not known yet.
-- A message to Instagram, Pinterest or Threads has at most 1000 characters, to TikTok at most 6000. It is typed key by key, so a long one takes up to a minute to go out.
+- **On YouTube everything is public.** A comment with its replies is one chat, and a message sent there is a reply that everyone can read. The provider says so with the capability `public`, and the server refuses to send (400) unless the body has `"public": true`, so that a program cannot publish by mistake.
+- YouTube tells the time of a comment only roughly ("2 months ago"), so times there are approximate; the order is exact. There are no unread counts.
+- A message to Instagram, Pinterest or Threads has at most 1000 characters, to TikTok at most 6000, a reply on YouTube at most 10000. It is typed key by key, so a long one takes up to a minute to go out.
 - X encrypts direct messages and asks for a chat PIN. The PIN is entered in the sign-in window, never through this API.
 - When the network does not confirm a message, sending answers 502 and says that it may have been sent. It is never repeated: check the conversation first.
 - Live messages arrive on `/events` as `{network}:new-message`, for example `linkedin:new-message`.

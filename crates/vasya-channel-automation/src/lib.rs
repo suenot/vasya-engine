@@ -6,7 +6,8 @@
 //! [instagram-automation](https://github.com/suenot/instagram-automation),
 //! [pinterest-automation](https://github.com/suenot/pinterest-automation),
 //! [tiktok-automation](https://github.com/suenot/tiktok-automation),
-//! [threads-automation](https://github.com/suenot/threads-automation)) that keeps a signed-in
+//! [threads-automation](https://github.com/suenot/threads-automation),
+//! [youtube-automation](https://github.com/suenot/youtube-automation)) that keeps a signed-in
 //! browser and serves a small HTTP API on loopback. All of them serve the same API, and this crate is its
 //! client: one [`AutomationProvider`] for each configured service.
 //!
@@ -37,6 +38,8 @@ pub struct Network {
     pub id: &'static str,
     /// The name people know.
     pub title: &'static str,
+    /// What is sent there is published for everyone, like a reply to a comment.
+    pub public: bool,
 }
 
 impl Network {
@@ -56,26 +59,38 @@ pub static NETWORKS: &[Network] = &[
     Network {
         id: "linkedin",
         title: "LinkedIn",
+        public: false,
     },
     Network {
         id: "x",
         title: "X",
+        public: false,
     },
     Network {
         id: "instagram",
         title: "Instagram",
+        public: false,
     },
     Network {
         id: "pinterest",
         title: "Pinterest",
+        public: false,
     },
     Network {
         id: "tiktok",
         title: "TikTok",
+        public: false,
     },
     Network {
         id: "threads",
         title: "Threads",
+        public: false,
+    },
+    // Comments under the owner's videos: a comment with its replies is one chat.
+    Network {
+        id: "youtube",
+        title: "YouTube",
+        public: true,
     },
 ];
 
@@ -178,14 +193,24 @@ fn seconds(id: &str) -> i64 {
         / 1000
 }
 
+/// `created_at` tells the time as well as the network does; an id may begin with a number that only
+/// keeps the order.
+fn written(m: &ServiceMessage) -> i64 {
+    m.created_at
+        .as_deref()
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .map_or_else(|| seconds(&m.id), |t| t.timestamp())
+}
+
 fn to_message(m: ServiceMessage, chat: &str) -> Message {
+    let timestamp = written(&m);
     let text = match (m.subject, m.text) {
         (Some(s), t) if !s.is_empty() && !t.is_empty() => format!("{s}\n\n{t}"),
         (Some(s), t) if t.is_empty() => s,
         (_, t) => t,
     };
     Message {
-        timestamp: seconds(&m.id),
+        timestamp,
         id: MessageId(m.id),
         chat_id: ChatId(chat.to_string()),
         text: (!text.is_empty()).then_some(text),
@@ -217,7 +242,12 @@ impl ChannelProvider for AutomationProvider {
         self.network().id.into()
     }
     fn capabilities(&self) -> Capabilities {
-        Capabilities::HISTORY | Capabilities::SEND | Capabilities::LIVE_UPDATES
+        let own = Capabilities::HISTORY | Capabilities::SEND | Capabilities::LIVE_UPDATES;
+        if self.network().public {
+            own | Capabilities::PUBLIC
+        } else {
+            own
+        }
     }
     async fn list_accounts(&self, _: &Caller) -> Result<Vec<AccountId>, ProviderError> {
         Ok(self
