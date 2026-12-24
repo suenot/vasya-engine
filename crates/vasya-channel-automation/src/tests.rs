@@ -72,11 +72,10 @@ async fn answer(
         c if c.starts_with("GET /accounts/linkedin-1/conversations/2-a==/messages") => {
             let mut file = message("1700000000123.2-m", false, "Body");
             file["subject"] = json!("Offer");
-            file["attachments"] = json!([{ "kind": "file", "name": "cv.pdf" }]);
-            (
-                StatusCode::OK,
-                Json(json!({ "messages": [file, message("1600000000000.2-l", true, "")] })),
-            )
+            file["attachments"] = json!([{ "kind": "forwarded", "name": null }, { "kind": "file", "name": "cv.pdf" }]);
+            let mut post = message("1600000000000.2-l", true, "");
+            post["attachments"] = json!([{ "kind": "shared", "name": null }]);
+            (StatusCode::OK, Json(json!({ "messages": [file, post] })))
         }
         "POST /accounts/linkedin-1/conversations/2-a==/messages" => match body["text"].as_str() {
             Some("lost") => (
@@ -152,7 +151,11 @@ fn a_network_id_fits_a_path_a_variable_and_an_event_name() {
             "{}",
             n.id
         );
-        assert!(NETWORKS[..i].iter().all(|other| other.id != n.id), "{}", n.id);
+        assert!(
+            NETWORKS[..i].iter().all(|other| other.id != n.id),
+            "{}",
+            n.id
+        );
     }
     assert_eq!(network("x").unwrap().setting("URL"), "VASYA_X_URL");
     assert_eq!(linkedin().setting("TOKEN"), "VASYA_LINKEDIN_TOKEN");
@@ -256,6 +259,7 @@ async fn history_reads_a_page_and_passes_the_offset() {
         ("document", Some("cv.pdf"))
     );
     assert!(list[1].outgoing && list[1].text.is_none());
+    assert_eq!(list[1].media.as_ref().unwrap().kind, "other");
     assert!(fake.seen.lock().unwrap()[0]
         .0
         .ends_with("/messages?limit=20&before=1.2-x"));
@@ -276,7 +280,11 @@ async fn a_message_is_sent_once_and_an_unconfirmed_one_says_so() {
         ("1700000001000.2-n", Some("Hello"), true)
     );
     let lost = p.send(&me(), &acct, &chat, text("lost")).await.unwrap_err();
-    assert!(lost.to_string().contains("LinkedIn did not confirm") && lost.to_string().contains("may have been sent"), "{lost}");
+    assert!(
+        lost.to_string().contains("LinkedIn did not confirm")
+            && lost.to_string().contains("may have been sent"),
+        "{lost}"
+    );
     assert!(
         matches!(p.send(&me(), &acct, &chat, text("many")).await, Err(ProviderError::InvalidInput(m)) if m.contains("daily limit"))
     );
@@ -309,7 +317,8 @@ async fn new_messages_reach_the_notifier() {
 async fn a_wrong_token_and_a_stopped_service_are_server_errors() {
     let (p, _) = setup("another-token-of-24-chars").await;
     assert!(matches!(p.accounts().await, Err(ProviderError::Upstream(m)) if m.contains("token")));
-    let p = AutomationProvider::new(HttpService::new(linkedin(), "http://127.0.0.1:9", TOKEN).unwrap());
+    let p =
+        AutomationProvider::new(HttpService::new(linkedin(), "http://127.0.0.1:9", TOKEN).unwrap());
     assert!(
         matches!(p.accounts().await, Err(ProviderError::Upstream(m)) if m.contains("not running"))
     );

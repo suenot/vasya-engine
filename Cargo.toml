@@ -4,7 +4,7 @@ exclude = ["sidecars/whatsapp-personal"]
 members = ["crates/vasya-channel", "crates/vasya-channel-automation", "crates/vasya-channel-discord", "crates/vasya-channel-email", "crates/vasya-channel-whatsapp", "crates/vasya-core", "crates/vasya-server", "crates/vasya-store"]
 
 [workspace.package]
-version = "0.22.0"
+version = "0.22.1"
 edition = "2021"
 license = "Unlicense"
 

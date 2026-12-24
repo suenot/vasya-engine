@@ -19,11 +19,11 @@ dependency pinned to a tag. Fix a bug here once and every client gets it.
 
 ```toml
 [dependencies]
-vasya-core = { git = "https://github.com/suenot/vasya-engine", tag = "v0.22.0" }
+vasya-core = { git = "https://github.com/suenot/vasya-engine", tag = "v0.22.1" }
 
 [patch.crates-io]
-grammers-session = { git = "https://github.com/suenot/vasya-engine", tag = "v0.22.0" }
-grammers-mtsender = { git = "https://github.com/suenot/vasya-engine", tag = "v0.22.0" }
+grammers-session = { git = "https://github.com/suenot/vasya-engine", tag = "v0.22.1" }
+grammers-mtsender = { git = "https://github.com/suenot/vasya-engine", tag = "v0.22.1" }
 ```
 
 Both patches are required: the engine ships fixed copies of these two grammers

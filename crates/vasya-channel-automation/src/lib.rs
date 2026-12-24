@@ -171,16 +171,22 @@ fn to_message(m: ServiceMessage, chat: &str) -> Message {
         text: (!text.is_empty()).then_some(text),
         sender: Some(m.sender.name),
         outgoing: m.outgoing,
-        media: m.attachments.into_iter().next().map(|a| MediaRef {
-            kind: match a.kind.as_str() {
-                "image" | "video" | "audio" => a.kind,
-                "gif" => "image".into(),
-                _ => "document".into(),
-            },
-            mime: None,
-            name: a.name,
-            size: None,
-        }),
+        // "forwarded" says how the message came, not what is attached to it.
+        media: m
+            .attachments
+            .into_iter()
+            .find(|a| a.kind != "forwarded")
+            .map(|a| MediaRef {
+                kind: match a.kind.as_str() {
+                    "image" | "video" | "audio" => a.kind,
+                    "gif" => "image".into(),
+                    "file" => "document".into(),
+                    _ => "other".into(),
+                },
+                mime: None,
+                name: a.name,
+                size: None,
+            }),
         sender_id: Some(m.sender.id),
     }
 }

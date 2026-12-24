@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.22.1] - 2026-12-24
+
+### Fixed
+- A forwarded message from LinkedIn or X was announced as a document. It now carries what was forwarded with it, or no attachment when it is text only.
+- Attachments that are neither a picture, a video, a sound nor a file (a shared post, a meeting) have the new media kind `other` instead of `document`. vasya-server 0.11.1.
+
 ## [0.22.0] - 2026-12-24
 
 ### Added
