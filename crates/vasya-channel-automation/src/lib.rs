@@ -4,7 +4,8 @@
 //! program for each network ([linkedin-automation](https://github.com/suenot/linkedin-automation),
 //! [x-automation](https://github.com/suenot/x-automation),
 //! [instagram-automation](https://github.com/suenot/instagram-automation),
-//! [pinterest-automation](https://github.com/suenot/pinterest-automation)) that keeps a signed-in
+//! [pinterest-automation](https://github.com/suenot/pinterest-automation),
+//! [tiktok-automation](https://github.com/suenot/tiktok-automation)) that keeps a signed-in
 //! browser and serves a small HTTP API on loopback. All of them serve the same API, and this crate is its
 //! client: one [`AutomationProvider`] for each configured service.
 //!
@@ -66,6 +67,10 @@ pub static NETWORKS: &[Network] = &[
     Network {
         id: "pinterest",
         title: "Pinterest",
+    },
+    Network {
+        id: "tiktok",
+        title: "TikTok",
     },
 ];
 

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-24
+
+### Added
+- **TikTok direct messages.** New provider `tiktok`, a client of the separate [tiktok-automation](https://github.com/suenot/tiktok-automation) service (0.3.0 or newer), which works in a signed-in browser on your computer. Chats, groups, message requests, history, sending text and live messages (`tiktok:new-message`) use the generic provider routes; `/api/v1/tiktok/accounts` lists accounts, opens the sign-in window and removes an account (human session only). Off until `VASYA_TIKTOK_URL` and `VASYA_TIKTOK_TOKEN` are set, and only with `AUTH_MODE=embedded`. Automation breaks TikTok's terms and an account can be restricted. Checked against a stand-in service, not yet with real TikTok conversations. vasya-server 0.14.0.
+
 ## [0.24.0] - 2026-12-24
 
 ### Added
