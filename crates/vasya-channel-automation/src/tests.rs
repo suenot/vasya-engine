@@ -159,7 +159,7 @@ fn a_network_id_fits_a_path_a_variable_and_an_event_name() {
     }
     assert_eq!(network("x").unwrap().setting("URL"), "VASYA_X_URL");
     assert_eq!(linkedin().setting("TOKEN"), "VASYA_LINKEDIN_TOKEN");
-    assert_eq!(network("tiktok").unwrap().program(), "tiktok-automation");
+    assert_eq!(network("threads").unwrap().program(), "threads-automation");
     assert!(network("telegram").is_none());
 }
 

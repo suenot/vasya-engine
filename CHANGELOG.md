@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-24
+
+### Added
+- **Threads direct messages.** New provider `threads`, a client of the separate [threads-automation](https://github.com/suenot/threads-automation) service (1.1.0 or newer), which works in a signed-in browser on your computer. Chats, groups, history, sending text and live messages (`threads:new-message`) use the generic provider routes; `/api/v1/threads/accounts` lists accounts, opens the sign-in window and removes an account (human session only). Off until `VASYA_THREADS_URL` and `VASYA_THREADS_TOKEN` are set, and only with `AUTH_MODE=embedded`. Automation breaks the terms of Threads and an account can be restricted. The service has read a real Threads inbox; sending was checked only against an invented one. vasya-server 0.15.0.
+
 ## [0.25.0] - 2026-12-24
 
 ### Added
