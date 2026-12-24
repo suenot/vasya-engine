@@ -12,6 +12,7 @@
 //!   VASYA_LINKEDIN_URL   linkedin-automation     (optional, e.g. http://127.0.0.1:8794; embedded mode only)
 //!   VASYA_LINKEDIN_TOKEN its bearer token        (LINKEDIN_AUTOMATION_TOKEN of the service, 24+ characters)
 //!   VASYA_X_URL, VASYA_X_TOKEN                   the same for x-automation, e.g. http://127.0.0.1:8797
+//!   VASYA_INSTAGRAM_URL, VASYA_INSTAGRAM_TOKEN   the same for instagram-automation, e.g. http://127.0.0.1:8799
 //!   VASYA_GOOGLE_CLIENT_ID      "Sign in with Google" for Gmail: OAuth client of type Desktop app
 //!   VASYA_GOOGLE_CLIENT_SECRET  its secret       (optional, both or none; embedded mode only)
 //!   VASYA_CORS_ORIGIN    allowed browser origin  (optional, e.g. https://vasya.marketmaker.cc)

@@ -6,7 +6,7 @@ The single source of truth for the Vasya messenger engine, shared by every clien
 - `crates/vasya-channel-email`: email over IMAP + SMTP with a password or a Google sign-in, or through macOS Mail.
 - `crates/vasya-channel-whatsapp`: WhatsApp provider (chat export import, Cloud API, personal accounts through the `sidecars/whatsapp-personal` program).
 - `crates/vasya-channel-discord`: Discord bot provider on the `twilight` libraries: server channels as chats, history, send, live messages, and a list of messages that wait for an answer.
-- `crates/vasya-channel-automation`: messages of LinkedIn and X through their separate services, [linkedin-automation](https://github.com/suenot/linkedin-automation) and [x-automation](https://github.com/suenot/x-automation): chats, history, text, live messages. The services share one HTTP API; a new network is one row in the table `NETWORKS`.
+- `crates/vasya-channel-automation`: messages of LinkedIn, X and Instagram through their separate services, [linkedin-automation](https://github.com/suenot/linkedin-automation), [x-automation](https://github.com/suenot/x-automation) and [instagram-automation](https://github.com/suenot/instagram-automation): chats, history, text, live messages. The services share one HTTP API; a new network is one row in the table `NETWORKS`.
 - `crates/vasya-core`: Tauri-free Telegram engine (grammers): sessions, updates, media, STT, translation.
 - `crates/vasya-server`: REST / GraphQL / SSE API over the core (library and standalone binary). Hosts the Telegram `ChannelProvider` adapter and `/api/v1/providers` (list, accounts, admin-only enable/disable, saved in `providers.json`).
 - `vendor/grammers-session`: patched grammers-session (channel-id range; plain private messages stay in the private chat).
@@ -80,18 +80,20 @@ GET  /api/v1/email/google/sign-in/{id}   # {"status": "waiting" | "done" | "fail
 
 Only with `AUTH_MODE=embedded`: Google sends the browser back to `127.0.0.1`. The refresh token is stored encrypted like a password and never returned. Checked against a stand-in for Google, not yet with a live account.
 
-## LinkedIn and X
+## LinkedIn, X and Instagram
 
-These networks have no messaging API for personal accounts, so the work is done by a separate program for each of them: [linkedin-automation](https://github.com/suenot/linkedin-automation) and [x-automation](https://github.com/suenot/x-automation). The program keeps a signed-in browser on your computer, and this server is its client. **Automation breaks the terms of these networks and the account can be restricted.** Each network is off until you configure it:
+These networks have no messaging API for personal accounts, so the work is done by a separate program for each of them: [linkedin-automation](https://github.com/suenot/linkedin-automation), [x-automation](https://github.com/suenot/x-automation) and [instagram-automation](https://github.com/suenot/instagram-automation). The program keeps a signed-in browser on your computer, and this server is its client. **Automation breaks the terms of these networks and the account can be restricted.** Each network is off until you configure it:
 
 ```sh
 VASYA_LINKEDIN_URL=http://127.0.0.1:8794   # loopback only
 VASYA_LINKEDIN_TOKEN=<LINKEDIN_AUTOMATION_TOKEN of the service, 24+ characters>
 VASYA_X_URL=http://127.0.0.1:8797
 VASYA_X_TOKEN=<X_AUTOMATION_TOKEN of the service, 24+ characters>
+VASYA_INSTAGRAM_URL=http://127.0.0.1:8799
+VASYA_INSTAGRAM_TOKEN=<INSTAGRAM_AUTOMATION_TOKEN of the service, 24+ characters>
 ```
 
-The routes are the same for both; `{network}` is `linkedin` or `x`:
+The routes are the same for all; `{network}` is `linkedin`, `x` or `instagram`:
 
 ```sh
 GET    /api/v1/{network}/accounts              # status: signing_in, starting, ready, signed_out, error
@@ -105,11 +107,12 @@ GET    /api/v1/providers/{network}/accounts/{acc}/chats   # then the generic his
 - Account routes are for a human session; agent keys read and send through the generic routes with their scopes.
 - The chat list holds at most the 100 newest conversations, each with `unread` and `last_message`.
 - Text only. An attachment is shown by kind and name, without its contents.
-- Reading leaves a conversation unread on LinkedIn. On X, reading a conversation marks it as read there.
+- Reading leaves a conversation unread on LinkedIn and Instagram. On X, reading a conversation marks it as read there.
+- A message to Instagram has at most 1000 characters. It is typed key by key, so a long one takes up to a minute to go out.
 - X encrypts direct messages and asks for a chat PIN. The PIN is entered in the sign-in window, never through this API.
 - When the network does not confirm a message, sending answers 502 and says that it may have been sent. It is never repeated: check the conversation first.
-- Live messages arrive on `/events` as `linkedin:new-message` and `x:new-message`.
-- Checked against stand-in services, not yet with a live LinkedIn or X inbox.
+- Live messages arrive on `/events` as `linkedin:new-message`, `x:new-message` and `instagram:new-message`.
+- Checked against stand-in services, not yet with a live inbox of any of these networks.
 
 ## The app's left rail
 

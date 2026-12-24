@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-24
+
+### Added
+- **Instagram direct messages.** New provider `instagram`, a client of the separate [instagram-automation](https://github.com/suenot/instagram-automation) service (0.3.0 or newer), which works in a signed-in browser on your computer. Chats, history, sending text and live messages (`instagram:new-message`) use the generic provider routes; `/api/v1/instagram/accounts` lists accounts, opens the sign-in window and removes an account (human session only). Off until `VASYA_INSTAGRAM_URL` and `VASYA_INSTAGRAM_TOKEN` are set, and only with `AUTH_MODE=embedded`. Reading leaves a conversation unread on Instagram. Automation breaks Instagram's terms and an account can be restricted. Checked against a stand-in service, not yet with a live Instagram inbox. vasya-server 0.12.0.
+
 ## [0.22.1] - 2026-12-24
 
 ### Fixed
