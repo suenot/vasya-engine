@@ -9,8 +9,9 @@
 //!   AUTH_MODE            "jwt" | "embedded"      (default jwt)
 //!   JWT_SECRET           HS256 secret            (required in jwt mode; share with backend/)
 //!   VASYA_LOCAL_TOKEN    bearer token            (embedded mode; generated+printed if unset)
-//!   VASYA_LINKEDIN_URL   linkedin-automation     (optional, e.g. http://127.0.0.1:8793; embedded mode only)
+//!   VASYA_LINKEDIN_URL   linkedin-automation     (optional, e.g. http://127.0.0.1:8794; embedded mode only)
 //!   VASYA_LINKEDIN_TOKEN its bearer token        (LINKEDIN_AUTOMATION_TOKEN of the service, 24+ characters)
+//!   VASYA_X_URL, VASYA_X_TOKEN                   the same for x-automation, e.g. http://127.0.0.1:8797
 //!   VASYA_GOOGLE_CLIENT_ID      "Sign in with Google" for Gmail: OAuth client of type Desktop app
 //!   VASYA_GOOGLE_CLIENT_SECRET  its secret       (optional, both or none; embedded mode only)
 //!   VASYA_CORS_ORIGIN    allowed browser origin  (optional, e.g. https://vasya.marketmaker.cc)
@@ -126,21 +127,23 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Optional LinkedIn accounts through the separate linkedin-automation service.
-    if let (Ok(url), Ok(token)) = (
-        std::env::var("VASYA_LINKEDIN_URL"),
-        std::env::var("VASYA_LINKEDIN_TOKEN"),
-    ) {
+    // Optional accounts of LinkedIn, X and the like through their separate automation services.
+    for network in vasya_channel_automation::NETWORKS {
+        let (url_name, token_name) = (network.setting("URL"), network.setting("TOKEN"));
+        let (Ok(url), Ok(token)) = (std::env::var(&url_name), std::env::var(&token_name)) else {
+            continue;
+        };
+        let title = network.title;
         if token.len() < 24 {
-            tracing::error!("VASYA_LINKEDIN_TOKEN must be at least 24 characters; LinkedIn stays off");
-        } else {
-            match vasya_channel_linkedin::service::HttpService::new(&url, &token) {
-                Ok(service) => {
-                    options.linkedin = Some(service);
-                    tracing::warn!("LinkedIn enabled: automation breaks LinkedIn's terms and an account can be restricted");
-                }
-                Err(e) => tracing::error!("VASYA_LINKEDIN_URL: {e}; LinkedIn stays off"),
+            tracing::error!("{token_name} must be at least 24 characters; {title} stays off");
+            continue;
+        }
+        match vasya_channel_automation::service::HttpService::new(network, &url, &token) {
+            Ok(service) => {
+                options.automation.push(service);
+                tracing::warn!("{title} enabled: automation breaks its terms and an account can be restricted");
             }
+            Err(e) => tracing::error!("{url_name}: {e}; {title} stays off"),
         }
     }
 
@@ -159,8 +162,8 @@ async fn main() -> Result<()> {
         d.start_all();
     }
 
-    if let Some(l) = &ctx.linkedin {
-        l.start();
+    for provider in &ctx.automation {
+        provider.start();
     }
 
     let mut app = build_router(ctx.clone());

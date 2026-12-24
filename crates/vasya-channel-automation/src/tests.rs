@@ -115,14 +115,18 @@ async fn answer(
     }
 }
 
-async fn setup(token: &str) -> (LinkedInProvider, Arc<Fake>) {
+fn linkedin() -> &'static Network {
+    network("linkedin").unwrap()
+}
+
+async fn setup(token: &str) -> (AutomationProvider, Arc<Fake>) {
     let fake = Arc::new(Fake::default());
     let app = Router::new().fallback(answer).with_state(fake.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (
-        LinkedInProvider::new(HttpService::new(&base, token).unwrap()),
+        AutomationProvider::new(HttpService::new(linkedin(), &base, token).unwrap()),
         fake,
     )
 }
@@ -141,13 +145,40 @@ fn text(t: &str) -> Outgoing {
 }
 
 #[test]
+fn a_network_id_fits_a_path_a_variable_and_an_event_name() {
+    for (i, n) in NETWORKS.iter().enumerate() {
+        assert!(
+            !n.id.is_empty() && n.id.bytes().all(|b| b.is_ascii_lowercase()),
+            "{}",
+            n.id
+        );
+        assert!(NETWORKS[..i].iter().all(|other| other.id != n.id), "{}", n.id);
+    }
+    assert_eq!(network("x").unwrap().setting("URL"), "VASYA_X_URL");
+    assert_eq!(linkedin().setting("TOKEN"), "VASYA_LINKEDIN_TOKEN");
+    assert!(network("telegram").is_none());
+}
+
+#[tokio::test]
+async fn a_provider_speaks_for_its_own_network() {
+    let (p, _) = setup(TOKEN).await;
+    assert_eq!(p.id().0, "linkedin");
+    let x = network("x").unwrap();
+    let p = AutomationProvider::new(HttpService::new(x, "http://127.0.0.1:9", TOKEN).unwrap());
+    assert_eq!(p.id().0, "x");
+    assert!(
+        matches!(p.accounts().await, Err(ProviderError::Upstream(m)) if m == "x-automation is not running")
+    );
+}
+
+#[test]
 fn only_a_loopback_address_is_accepted() {
     for good in [
         "http://127.0.0.1:8793",
         "http://localhost:8793/",
         "http://[::1]:8793",
     ] {
-        assert!(HttpService::new(good, TOKEN).is_ok(), "{good}");
+        assert!(HttpService::new(linkedin(), good, TOKEN).is_ok(), "{good}");
     }
     for bad in [
         "http://10.0.0.2:8793",
@@ -155,7 +186,7 @@ fn only_a_loopback_address_is_accepted() {
         "http://127.0.0.1.example.com",
         "nonsense",
     ] {
-        assert!(HttpService::new(bad, TOKEN).is_err(), "{bad}");
+        assert!(HttpService::new(linkedin(), bad, TOKEN).is_err(), "{bad}");
     }
 }
 
@@ -245,7 +276,7 @@ async fn a_message_is_sent_once_and_an_unconfirmed_one_says_so() {
         ("1700000001000.2-n", Some("Hello"), true)
     );
     let lost = p.send(&me(), &acct, &chat, text("lost")).await.unwrap_err();
-    assert!(lost.to_string().contains("may have been sent"), "{lost}");
+    assert!(lost.to_string().contains("LinkedIn did not confirm") && lost.to_string().contains("may have been sent"), "{lost}");
     assert!(
         matches!(p.send(&me(), &acct, &chat, text("many")).await, Err(ProviderError::InvalidInput(m)) if m.contains("daily limit"))
     );
@@ -278,7 +309,7 @@ async fn new_messages_reach_the_notifier() {
 async fn a_wrong_token_and_a_stopped_service_are_server_errors() {
     let (p, _) = setup("another-token-of-24-chars").await;
     assert!(matches!(p.accounts().await, Err(ProviderError::Upstream(m)) if m.contains("token")));
-    let p = LinkedInProvider::new(HttpService::new("http://127.0.0.1:9", TOKEN).unwrap());
+    let p = AutomationProvider::new(HttpService::new(linkedin(), "http://127.0.0.1:9", TOKEN).unwrap());
     assert!(
         matches!(p.accounts().await, Err(ProviderError::Upstream(m)) if m.contains("not running"))
     );

@@ -1,13 +1,15 @@
-//! LinkedIn messages behind the provider-neutral `ChannelProvider` trait.
+//! Messages of social networks behind the provider-neutral `ChannelProvider` trait.
 //!
-//! LinkedIn has no messaging API for personal accounts, so the work is done by a separate
-//! program, [linkedin-automation](https://github.com/suenot/linkedin-automation), that keeps a
-//! signed-in browser and serves a small HTTP API on loopback. This crate is its client.
+//! These networks have no messaging API for personal accounts, so the work is done by a separate
+//! program for each network, such as [linkedin-automation](https://github.com/suenot/linkedin-automation)
+//! or [x-automation](https://github.com/suenot/x-automation), that keeps a signed-in browser and
+//! serves a small HTTP API on loopback. All of them serve the same API, and this crate is its
+//! client: one [`AutomationProvider`] for each configured service.
 //!
-//! The service holds the accounts of one person and knows no users, so this provider must only be
+//! A service holds the accounts of one person and knows no users, so these providers must only be
 //! registered on a server with a single owner (vasya-server does that in embedded mode).
-//! Automation breaks LinkedIn's terms and an account can be restricted: the operator starts the
-//! service on purpose.
+//! Automation breaks the terms of these networks and an account can be restricted: the operator
+//! starts a service on purpose.
 
 pub mod service;
 
@@ -24,6 +26,43 @@ use vasya_channel::{
 
 pub use service::AccountInfo;
 
+/// A network whose messages come from its own `<id>-automation` program.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Network {
+    /// The provider id, also a segment of the API paths and the prefix of its events.
+    pub id: &'static str,
+    /// The name people know.
+    pub title: &'static str,
+}
+
+impl Network {
+    /// The name of the program, for messages to the operator.
+    pub fn program(&self) -> String {
+        format!("{}-automation", self.id)
+    }
+
+    /// The variable that configures the service: `setting("URL")` is `VASYA_X_URL` for X.
+    pub fn setting(&self, name: &str) -> String {
+        format!("VASYA_{}_{name}", self.id.to_uppercase())
+    }
+}
+
+/// Every network this crate can serve. A new package that speaks the same API needs one row here.
+pub static NETWORKS: &[Network] = &[
+    Network {
+        id: "linkedin",
+        title: "LinkedIn",
+    },
+    Network {
+        id: "x",
+        title: "X",
+    },
+];
+
+pub fn network(id: &str) -> Option<&'static Network> {
+    NETWORKS.iter().find(|n| n.id == id)
+}
+
 /// Most conversations or messages the service gives in one answer.
 const MAX_PAGE: usize = 100;
 const RETRY_FIRST: Duration = Duration::from_secs(2);
@@ -31,19 +70,23 @@ const RETRY_MAX: Duration = Duration::from_secs(60);
 
 pub type Notifier = Arc<dyn Fn(ChannelEvent) + Send + Sync>;
 
-pub struct LinkedInProvider {
+pub struct AutomationProvider {
     service: HttpService,
     notifier: Arc<RwLock<Option<Notifier>>>,
     events: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
-impl LinkedInProvider {
+impl AutomationProvider {
     pub fn new(service: HttpService) -> Self {
         Self {
             service,
             notifier: Arc::default(),
             events: Mutex::default(),
         }
+    }
+
+    pub fn network(&self) -> &'static Network {
+        self.service.network()
     }
 
     /// Called for each live message (the server turns it into an SSE event).
@@ -98,7 +141,7 @@ async fn listen(service: HttpService, notifier: Arc<RwLock<Option<Notifier>>>) {
                 }
             }
             Err(e) => {
-                tracing::debug!(error = %e, "linkedin-automation events unavailable");
+                tracing::debug!(network = service.network().id, error = %e, "events unavailable");
                 tokio::time::sleep(pause).await;
                 pause = (pause * 2).min(RETRY_MAX);
             }
@@ -106,7 +149,7 @@ async fn listen(service: HttpService, notifier: Arc<RwLock<Option<Notifier>>>) {
     }
 }
 
-/// Service ids start with the time in milliseconds: "<ms>.<LinkedIn id>".
+/// Service ids start with the time in milliseconds: "<ms>.<the network's id>".
 fn seconds(id: &str) -> i64 {
     id.split('.')
         .next()
@@ -143,9 +186,9 @@ fn to_message(m: ServiceMessage, chat: &str) -> Message {
 }
 
 #[async_trait]
-impl ChannelProvider for LinkedInProvider {
+impl ChannelProvider for AutomationProvider {
     fn id(&self) -> ProviderId {
-        "linkedin".into()
+        self.network().id.into()
     }
     fn capabilities(&self) -> Capabilities {
         Capabilities::HISTORY | Capabilities::SEND | Capabilities::LIVE_UPDATES

@@ -27,8 +27,8 @@ pub mod email;
 pub mod events;
 pub mod folders;
 pub mod graphql_http;
-#[cfg(feature = "linkedin")]
-pub mod linkedin;
+#[cfg(feature = "automation")]
+pub mod automation;
 pub mod media;
 pub mod messages;
 pub mod rail;
@@ -337,14 +337,8 @@ pub fn api_router(ctx: Arc<ServerContext>) -> Router {
         .route("/email/google/sign-in", post(email::google_start))
         .route("/email/google/sign-in/{id}", get(email::google_state));
 
-    #[cfg(feature = "linkedin")]
-    let protected = protected
-        .route(
-            "/linkedin/accounts",
-            get(linkedin::list_accounts).post(linkedin::add_account),
-        )
-        .route("/linkedin/accounts/{acc}", delete(linkedin::delete_account))
-        .route("/linkedin/accounts/{acc}/login", post(linkedin::sign_in));
+    #[cfg(feature = "automation")]
+    let protected = protected.merge(automation::routes());
 
     #[cfg(feature = "whatsapp")]
     let protected = protected

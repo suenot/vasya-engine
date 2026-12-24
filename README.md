@@ -6,7 +6,7 @@ The single source of truth for the Vasya messenger engine, shared by every clien
 - `crates/vasya-channel-email`: email over IMAP + SMTP with a password or a Google sign-in, or through macOS Mail.
 - `crates/vasya-channel-whatsapp`: WhatsApp provider (chat export import, Cloud API, personal accounts through the `sidecars/whatsapp-personal` program).
 - `crates/vasya-channel-discord`: Discord bot provider on the `twilight` libraries: server channels as chats, history, send, live messages, and a list of messages that wait for an answer.
-- `crates/vasya-channel-linkedin`: LinkedIn messages through the separate [linkedin-automation](https://github.com/suenot/linkedin-automation) service: chats, history, text, live messages.
+- `crates/vasya-channel-automation`: messages of LinkedIn and X through their separate services, [linkedin-automation](https://github.com/suenot/linkedin-automation) and [x-automation](https://github.com/suenot/x-automation): chats, history, text, live messages. The services share one HTTP API; a new network is one row in the table `NETWORKS`.
 - `crates/vasya-core`: Tauri-free Telegram engine (grammers): sessions, updates, media, STT, translation.
 - `crates/vasya-server`: REST / GraphQL / SSE API over the core (library and standalone binary). Hosts the Telegram `ChannelProvider` adapter and `/api/v1/providers` (list, accounts, admin-only enable/disable, saved in `providers.json`).
 - `vendor/grammers-session`: patched grammers-session (channel-id range; plain private messages stay in the private chat).
@@ -19,11 +19,11 @@ dependency pinned to a tag. Fix a bug here once and every client gets it.
 
 ```toml
 [dependencies]
-vasya-core = { git = "https://github.com/suenot/vasya-engine", tag = "v0.21.0" }
+vasya-core = { git = "https://github.com/suenot/vasya-engine", tag = "v0.22.0" }
 
 [patch.crates-io]
-grammers-session = { git = "https://github.com/suenot/vasya-engine", tag = "v0.21.0" }
-grammers-mtsender = { git = "https://github.com/suenot/vasya-engine", tag = "v0.21.0" }
+grammers-session = { git = "https://github.com/suenot/vasya-engine", tag = "v0.22.0" }
+grammers-mtsender = { git = "https://github.com/suenot/vasya-engine", tag = "v0.22.0" }
 ```
 
 Both patches are required: the engine ships fixed copies of these two grammers
@@ -80,29 +80,36 @@ GET  /api/v1/email/google/sign-in/{id}   # {"status": "waiting" | "done" | "fail
 
 Only with `AUTH_MODE=embedded`: Google sends the browser back to `127.0.0.1`. The refresh token is stored encrypted like a password and never returned. Checked against a stand-in for Google, not yet with a live account.
 
-## LinkedIn
+## LinkedIn and X
 
-LinkedIn has no messaging API for personal accounts, so the work is done by [linkedin-automation](https://github.com/suenot/linkedin-automation): it keeps a signed-in browser on your computer, and this server is its client. **Automation breaks LinkedIn's terms and the account can be restricted.** Off until you configure it:
+These networks have no messaging API for personal accounts, so the work is done by a separate program for each of them: [linkedin-automation](https://github.com/suenot/linkedin-automation) and [x-automation](https://github.com/suenot/x-automation). The program keeps a signed-in browser on your computer, and this server is its client. **Automation breaks the terms of these networks and the account can be restricted.** Each network is off until you configure it:
 
 ```sh
-VASYA_LINKEDIN_URL=http://127.0.0.1:8793   # loopback only
+VASYA_LINKEDIN_URL=http://127.0.0.1:8794   # loopback only
 VASYA_LINKEDIN_TOKEN=<LINKEDIN_AUTOMATION_TOKEN of the service, 24+ characters>
+VASYA_X_URL=http://127.0.0.1:8797
+VASYA_X_TOKEN=<X_AUTOMATION_TOKEN of the service, 24+ characters>
 ```
+
+The routes are the same for both; `{network}` is `linkedin` or `x`:
 
 ```sh
-GET    /api/v1/linkedin/accounts              # status: signing_in, starting, ready, signed_out, error
-POST   /api/v1/linkedin/accounts              # opens a sign-in window on that computer
-POST   /api/v1/linkedin/accounts/{acc}/login  # signs in again
-DELETE /api/v1/linkedin/accounts/{acc}
-GET    /api/v1/providers/linkedin/accounts/{acc}/chats   # then the generic history and send routes
+GET    /api/v1/{network}/accounts              # status: signing_in, starting, ready, signed_out, error
+POST   /api/v1/{network}/accounts              # opens a sign-in window on that computer
+POST   /api/v1/{network}/accounts/{acc}/login  # signs in again
+DELETE /api/v1/{network}/accounts/{acc}
+GET    /api/v1/providers/{network}/accounts/{acc}/chats   # then the generic history and send routes
 ```
 
-- Works only with `AUTH_MODE=embedded`: the service holds one person's accounts and does not know users.
+- Works only with `AUTH_MODE=embedded`: a service holds one person's accounts and does not know users.
 - Account routes are for a human session; agent keys read and send through the generic routes with their scopes.
 - The chat list holds at most the 100 newest conversations, each with `unread` and `last_message`.
-- Text only. An attachment is shown by kind and name, without its contents. Reading does not mark a conversation as read on LinkedIn.
-- When LinkedIn does not confirm a message, sending answers 502 and says that it may have been sent. It is never repeated: check the conversation first.
-- Live messages arrive on `/events` as `linkedin:new-message`.
+- Text only. An attachment is shown by kind and name, without its contents.
+- Reading leaves a conversation unread on LinkedIn. On X, reading a conversation marks it as read there.
+- X encrypts direct messages and asks for a chat PIN. The PIN is entered in the sign-in window, never through this API.
+- When the network does not confirm a message, sending answers 502 and says that it may have been sent. It is never repeated: check the conversation first.
+- Live messages arrive on `/events` as `linkedin:new-message` and `x:new-message`.
+- Checked against stand-in services, not yet with a live LinkedIn or X inbox.
 
 ## The app's left rail
 
