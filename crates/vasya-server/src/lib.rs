@@ -2176,6 +2176,14 @@ mod tests {
             (dir, ctx)
         }
 
+        async fn every_service() -> Vec<HttpService> {
+            let mut services = Vec::new();
+            for network in vasya_channel_automation::NETWORKS {
+                services.push(service(network.id).await);
+            }
+            services
+        }
+
         fn embedded() -> AuthMode {
             AuthMode::EmbeddedLocal { token: "tok".into() }
         }
@@ -2196,36 +2204,33 @@ mod tests {
 
         #[tokio::test]
         async fn the_owner_manages_accounts_and_an_agent_key_does_not() {
-            let (_dir, ctx) = context(embedded(), vec![service("linkedin").await, service("x").await, service("instagram").await]);
+            let (_dir, ctx) = context(embedded(), every_service().await);
             let app = build_router(ctx);
             let none = serde_json::Value::Null;
-            for (network, first, second) in
-                [("linkedin", "linkedin-1", "linkedin-2"), ("x", "x-1", "x-2"), ("instagram", "instagram-1", "instagram-2")]
-            {
+            for network in vasya_channel_automation::NETWORKS.iter().map(|n| n.id) {
+                let (first, second) = (format!("{network}-1"), format!("{network}-2"));
                 let path = format!("/api/v1/{network}/accounts");
                 let (status, list) = call(&app, "tok", "GET", &path, none.clone()).await;
-                assert_eq!((status, list[0]["account_id"].as_str(), list[0]["status"].as_str()), (StatusCode::OK, Some(first), Some("ready")));
+                assert_eq!((status, list[0]["account_id"].as_str(), list[0]["status"].as_str()), (StatusCode::OK, Some(first.as_str()), Some("ready")));
                 let (status, added) = call(&app, "tok", "POST", &path, none.clone()).await;
-                assert_eq!((status, added["account_id"].as_str()), (StatusCode::OK, Some(second)));
+                assert_eq!((status, added["account_id"].as_str()), (StatusCode::OK, Some(second.as_str())));
                 let (status, own) = call(&app, "tok", "GET", &format!("/api/v1/providers/{network}/accounts"), none.clone()).await;
                 assert_eq!(status, StatusCode::OK);
-                assert!(own.to_string().contains(first) && !own.to_string().contains(second), "{own}");
+                assert!(own.to_string().contains(&first) && !own.to_string().contains(&second), "{own}");
             }
 
             let key = json!({ "name": "bot", "scopes": ["messages:read", "messages:send"] });
             let (_, key) = call(&app, "tok", "POST", "/api/v1/agent-keys", key).await;
             let agent = key["secret"].as_str().unwrap();
-            for (method, path) in [
-                ("GET", "/api/v1/linkedin/accounts"),
-                ("POST", "/api/v1/linkedin/accounts"),
-                ("POST", "/api/v1/linkedin/accounts/linkedin-1/login"),
-                ("DELETE", "/api/v1/linkedin/accounts/linkedin-1"),
-                ("GET", "/api/v1/x/accounts"),
-                ("POST", "/api/v1/x/accounts/x-1/login"),
-                ("GET", "/api/v1/instagram/accounts"),
-                ("POST", "/api/v1/instagram/accounts/instagram-1/login"),
-            ] {
-                assert_eq!(call(&app, agent, method, path, none.clone()).await.0, StatusCode::FORBIDDEN, "{method} {path}");
+            for network in vasya_channel_automation::NETWORKS.iter().map(|n| n.id) {
+                for (method, path) in [
+                    ("GET", format!("/api/v1/{network}/accounts")),
+                    ("POST", format!("/api/v1/{network}/accounts")),
+                    ("POST", format!("/api/v1/{network}/accounts/{network}-1/login")),
+                    ("DELETE", format!("/api/v1/{network}/accounts/{network}-1")),
+                ] {
+                    assert_eq!(call(&app, agent, method, &path, none.clone()).await.0, StatusCode::FORBIDDEN, "{method} {path}");
+                }
             }
         }
 
@@ -2241,22 +2246,21 @@ mod tests {
 
         #[tokio::test]
         async fn each_network_announces_messages_under_its_own_name() {
-            let (_dir, ctx) = context(embedded(), vec![service("linkedin").await, service("x").await, service("instagram").await]);
+            let (_dir, ctx) = context(embedded(), every_service().await);
             let mut bus = ctx.events.subscribe();
             for provider in &ctx.automation {
                 provider.start();
             }
             let mut seen = Vec::new();
-            while seen.len() < 3 {
+            while seen.len() < vasya_channel_automation::NETWORKS.len() {
                 let event = tokio::time::timeout(std::time::Duration::from_secs(5), bus.recv()).await.unwrap().unwrap();
                 assert_eq!(event.payload["message"]["text"], "Hi");
                 seen.push(format!("{} {} {}", event.name, event.payload["provider"].as_str().unwrap(), event.payload["accountId"].as_str().unwrap()));
             }
+            let mut expected: Vec<_> = vasya_channel_automation::NETWORKS.iter().map(|n| format!("{0}:new-message {0} {0}-1", n.id)).collect();
             seen.sort();
-            assert_eq!(
-                seen,
-                ["instagram:new-message instagram instagram-1", "linkedin:new-message linkedin linkedin-1", "x:new-message x x-1"]
-            );
+            expected.sort();
+            assert_eq!(seen, expected);
         }
 
         #[tokio::test]

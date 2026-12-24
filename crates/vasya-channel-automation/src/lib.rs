@@ -3,7 +3,8 @@
 //! These networks have no messaging API for personal accounts, so the work is done by a separate
 //! program for each network ([linkedin-automation](https://github.com/suenot/linkedin-automation),
 //! [x-automation](https://github.com/suenot/x-automation),
-//! [instagram-automation](https://github.com/suenot/instagram-automation)) that keeps a signed-in
+//! [instagram-automation](https://github.com/suenot/instagram-automation),
+//! [pinterest-automation](https://github.com/suenot/pinterest-automation)) that keeps a signed-in
 //! browser and serves a small HTTP API on loopback. All of them serve the same API, and this crate is its
 //! client: one [`AutomationProvider`] for each configured service.
 //!
@@ -61,6 +62,10 @@ pub static NETWORKS: &[Network] = &[
     Network {
         id: "instagram",
         title: "Instagram",
+    },
+    Network {
+        id: "pinterest",
+        title: "Pinterest",
     },
 ];
 
