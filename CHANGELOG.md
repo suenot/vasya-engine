@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-24
+
+### Added
+- **Facebook messages.** New provider `facebook`, a client of the separate [facebook-automation](https://github.com/suenot/facebook-automation) service (1.2.0 or newer), which works in a signed-in browser on your computer. Messenger chats, encrypted ones included, groups, history, sending text and live messages (`facebook:new-message`) use the generic provider routes; `/api/v1/facebook/accounts` lists accounts, opens the sign-in window and removes an account (human session only). Opening a chat marks it as read on Facebook. Off until `VASYA_FACEBOOK_URL` and `VASYA_FACEBOOK_TOKEN` are set, and only with `AUTH_MODE=embedded`. Automation breaks Facebook's terms and an account can be restricted. The service has read a real Messenger inbox; sending was checked only against an invented one. vasya-server 0.17.0.
+
 ## [0.27.0] - 2026-12-24
 
 ### Added

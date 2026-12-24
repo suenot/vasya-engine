@@ -7,6 +7,7 @@
 //! [pinterest-automation](https://github.com/suenot/pinterest-automation),
 //! [tiktok-automation](https://github.com/suenot/tiktok-automation),
 //! [threads-automation](https://github.com/suenot/threads-automation),
+//! [facebook-automation](https://github.com/suenot/facebook-automation),
 //! [youtube-automation](https://github.com/suenot/youtube-automation)) that keeps a signed-in
 //! browser and serves a small HTTP API on loopback. All of them serve the same API, and this crate is its
 //! client: one [`AutomationProvider`] for each configured service.
@@ -84,6 +85,11 @@ pub static NETWORKS: &[Network] = &[
     Network {
         id: "threads",
         title: "Threads",
+        public: false,
+    },
+    Network {
+        id: "facebook",
+        title: "Facebook",
         public: false,
     },
     // Comments under the owner's videos: a comment with its replies is one chat.

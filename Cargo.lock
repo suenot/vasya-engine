@@ -3660,7 +3660,7 @@ dependencies = [
 
 [[package]]
 name = "vasya-channel-automation"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3676,7 +3676,7 @@ dependencies = [
 
 [[package]]
 name = "vasya-channel-discord"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -3695,7 +3695,7 @@ dependencies = [
 
 [[package]]
 name = "vasya-channel-email"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "async-imap",
  "async-trait",
@@ -3718,7 +3718,7 @@ dependencies = [
 
 [[package]]
 name = "vasya-channel-whatsapp"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "hmac",
@@ -3760,7 +3760,7 @@ dependencies = [
 
 [[package]]
 name = "vasya-server"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "async-graphql",
