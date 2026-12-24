@@ -15,6 +15,7 @@
 //!   VASYA_INSTAGRAM_URL, VASYA_INSTAGRAM_TOKEN   the same for instagram-automation, e.g. http://127.0.0.1:8799
 //!   VASYA_PINTEREST_URL, VASYA_PINTEREST_TOKEN   the same for pinterest-automation, e.g. http://127.0.0.1:8800
 //!   VASYA_TIKTOK_URL, VASYA_TIKTOK_TOKEN         the same for tiktok-automation, e.g. http://127.0.0.1:8801
+//!   VASYA_THREADS_URL, VASYA_THREADS_TOKEN       the same for threads-automation, e.g. http://127.0.0.1:8798
 //!   VASYA_GOOGLE_CLIENT_ID      "Sign in with Google" for Gmail: OAuth client of type Desktop app
 //!   VASYA_GOOGLE_CLIENT_SECRET  its secret       (optional, both or none; embedded mode only)
 //!   VASYA_CORS_ORIGIN    allowed browser origin  (optional, e.g. https://vasya.marketmaker.cc)
