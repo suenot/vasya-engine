@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-24
+
+### Added
+- **Pinterest direct messages.** New provider `pinterest`, a client of the separate [pinterest-automation](https://github.com/suenot/pinterest-automation) service (0.4.0 or newer), which works in a signed-in browser on your computer. Chats, history, sending text and live messages (`pinterest:new-message`) use the generic provider routes; `/api/v1/pinterest/accounts` lists accounts, opens the sign-in window and removes an account (human session only). Off until `VASYA_PINTEREST_URL` and `VASYA_PINTEREST_TOKEN` are set, and only with `AUTH_MODE=embedded`. Automation breaks Pinterest's terms and an account can be restricted. Checked against a stand-in service, not yet with real Pinterest conversations. vasya-server 0.13.0.
+
 ## [0.23.0] - 2026-12-24
 
 ### Added
