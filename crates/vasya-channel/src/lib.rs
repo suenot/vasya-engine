@@ -22,6 +22,8 @@ bitflags::bitflags! {
         const CALLS = 1 << 9;
         const LIVE_UPDATES = 1 << 10;
         const THREADS = 1 << 11;
+        /// A sent message is published: everyone can read it, not only the people in the chat.
+        const PUBLIC = 1 << 12;
     }
 }
 impl Capabilities {
@@ -39,6 +41,7 @@ impl Capabilities {
             (Self::CALLS, "calls"),
             (Self::LIVE_UPDATES, "live_updates"),
             (Self::THREADS, "threads"),
+            (Self::PUBLIC, "public"),
         ]
         .into_iter()
         .filter_map(|(flag, name)| self.contains(flag).then_some(name))
@@ -68,6 +71,7 @@ impl<'de> Deserialize<'de> for Capabilities {
                 "calls" => Self::CALLS,
                 "live_updates" => Self::LIVE_UPDATES,
                 "threads" => Self::THREADS,
+                "public" => Self::PUBLIC,
                 _ => {
                     return Err(serde::de::Error::custom(format!(
                         "unknown capability: {name}"
@@ -383,6 +387,18 @@ mod tests {
         ) -> Result<Message, ProviderError> {
             Err(ProviderError::Unsupported("send".into()))
         }
+    }
+    #[test]
+    fn every_capability_has_a_name_that_reads_back() {
+        let names = serde_json::to_value(Capabilities::all()).unwrap();
+        assert_eq!(
+            names.as_array().unwrap().len(),
+            Capabilities::all().iter().count()
+        );
+        assert_eq!(
+            serde_json::from_value::<Capabilities>(names).unwrap(),
+            Capabilities::all()
+        );
     }
     #[test]
     fn registry_enable_disable_and_unknown() {

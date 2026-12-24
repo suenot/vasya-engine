@@ -73,6 +73,8 @@ pub(crate) struct ServiceMessage {
     #[serde(default)]
     pub subject: Option<String>,
     #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
     pub attachments: Vec<Attachment>,
 }
 

@@ -159,7 +159,7 @@ fn a_network_id_fits_a_path_a_variable_and_an_event_name() {
     }
     assert_eq!(network("x").unwrap().setting("URL"), "VASYA_X_URL");
     assert_eq!(linkedin().setting("TOKEN"), "VASYA_LINKEDIN_TOKEN");
-    assert_eq!(network("threads").unwrap().program(), "threads-automation");
+    assert_eq!(network("youtube").unwrap().program(), "youtube-automation");
     assert!(network("telegram").is_none());
 }
 
@@ -217,6 +217,37 @@ async fn accounts_sign_in_and_remove() {
         p.remove("..").await,
         Err(ProviderError::InvalidInput(_))
     ));
+}
+
+#[test]
+fn only_a_network_of_public_replies_says_so() {
+    let public: Vec<_> = NETWORKS
+        .iter()
+        .filter(|n| {
+            AutomationProvider::new(HttpService::new(n, "http://127.0.0.1:9", TOKEN).unwrap())
+                .capabilities()
+                .contains(Capabilities::PUBLIC)
+        })
+        .map(|n| n.id)
+        .collect();
+    assert_eq!(public, ["youtube"]);
+}
+
+#[test]
+fn a_message_has_the_time_the_network_tells() {
+    let at = |id: &str, created_at: Value| {
+        let mut m = message(id, false, "Hi");
+        m["created_at"] = created_at;
+        to_message(serde_json::from_value(m).unwrap(), "c").timestamp
+    };
+    assert_eq!(at("0.Ug", json!("2023-11-14T22:13:20Z")), 1_700_000_000);
+    assert_eq!(
+        at("0.Ug", json!("2023-11-14T22:13:20.500000+00:00")),
+        1_700_000_000
+    );
+    assert_eq!(at("1700000000123.2-m", Value::Null), 1_700_000_000);
+    assert_eq!(at("1700000000123.2-m", json!("soon")), 1_700_000_000);
+    assert_eq!(at("0.Ug", Value::Null), 0);
 }
 
 #[tokio::test]
