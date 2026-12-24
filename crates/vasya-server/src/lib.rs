@@ -2196,10 +2196,12 @@ mod tests {
 
         #[tokio::test]
         async fn the_owner_manages_accounts_and_an_agent_key_does_not() {
-            let (_dir, ctx) = context(embedded(), vec![service("linkedin").await, service("x").await]);
+            let (_dir, ctx) = context(embedded(), vec![service("linkedin").await, service("x").await, service("instagram").await]);
             let app = build_router(ctx);
             let none = serde_json::Value::Null;
-            for (network, first, second) in [("linkedin", "linkedin-1", "linkedin-2"), ("x", "x-1", "x-2")] {
+            for (network, first, second) in
+                [("linkedin", "linkedin-1", "linkedin-2"), ("x", "x-1", "x-2"), ("instagram", "instagram-1", "instagram-2")]
+            {
                 let path = format!("/api/v1/{network}/accounts");
                 let (status, list) = call(&app, "tok", "GET", &path, none.clone()).await;
                 assert_eq!((status, list[0]["account_id"].as_str(), list[0]["status"].as_str()), (StatusCode::OK, Some(first), Some("ready")));
@@ -2220,6 +2222,8 @@ mod tests {
                 ("DELETE", "/api/v1/linkedin/accounts/linkedin-1"),
                 ("GET", "/api/v1/x/accounts"),
                 ("POST", "/api/v1/x/accounts/x-1/login"),
+                ("GET", "/api/v1/instagram/accounts"),
+                ("POST", "/api/v1/instagram/accounts/instagram-1/login"),
             ] {
                 assert_eq!(call(&app, agent, method, path, none.clone()).await.0, StatusCode::FORBIDDEN, "{method} {path}");
             }
@@ -2237,19 +2241,22 @@ mod tests {
 
         #[tokio::test]
         async fn each_network_announces_messages_under_its_own_name() {
-            let (_dir, ctx) = context(embedded(), vec![service("linkedin").await, service("x").await]);
+            let (_dir, ctx) = context(embedded(), vec![service("linkedin").await, service("x").await, service("instagram").await]);
             let mut bus = ctx.events.subscribe();
             for provider in &ctx.automation {
                 provider.start();
             }
             let mut seen = Vec::new();
-            while seen.len() < 2 {
+            while seen.len() < 3 {
                 let event = tokio::time::timeout(std::time::Duration::from_secs(5), bus.recv()).await.unwrap().unwrap();
                 assert_eq!(event.payload["message"]["text"], "Hi");
                 seen.push(format!("{} {} {}", event.name, event.payload["provider"].as_str().unwrap(), event.payload["accountId"].as_str().unwrap()));
             }
             seen.sort();
-            assert_eq!(seen, ["linkedin:new-message linkedin linkedin-1", "x:new-message x x-1"]);
+            assert_eq!(
+                seen,
+                ["instagram:new-message instagram instagram-1", "linkedin:new-message linkedin linkedin-1", "x:new-message x x-1"]
+            );
         }
 
         #[tokio::test]
