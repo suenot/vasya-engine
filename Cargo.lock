@@ -3659,8 +3659,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "vasya-channel-automation"
+version = "0.22.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+ "vasya-channel",
+]
+
+[[package]]
 name = "vasya-channel-discord"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -3679,7 +3694,7 @@ dependencies = [
 
 [[package]]
 name = "vasya-channel-email"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "async-imap",
  "async-trait",
@@ -3701,23 +3716,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "vasya-channel-linkedin"
-version = "0.21.0"
-dependencies = [
- "async-trait",
- "axum",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "uuid",
- "vasya-channel",
-]
-
-[[package]]
 name = "vasya-channel-whatsapp"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "async-trait",
  "hmac",
@@ -3759,7 +3759,7 @@ dependencies = [
 
 [[package]]
 name = "vasya-server"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "async-graphql",
@@ -3788,9 +3788,9 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "vasya-channel",
+ "vasya-channel-automation",
  "vasya-channel-discord",
  "vasya-channel-email",
- "vasya-channel-linkedin",
  "vasya-channel-whatsapp",
  "vasya-core",
  "vasya-store",

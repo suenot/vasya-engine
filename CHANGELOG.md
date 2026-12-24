@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-24
+
+### Added
+- **X direct messages.** New provider `x`, a client of the separate [x-automation](https://github.com/suenot/x-automation) service (0.2.0 or newer), which works in a signed-in browser on your computer. Chats, history, sending text and live messages (`x:new-message`) use the generic provider routes; `/api/v1/x/accounts` lists accounts, opens the sign-in window and removes an account (human session only). Off until `VASYA_X_URL` and `VASYA_X_TOKEN` are set, and only with `AUTH_MODE=embedded`. Reading a conversation marks it as read on X. Automation breaks X's terms and an account can be restricted. Checked against a stand-in service, not yet with a live X inbox. vasya-server 0.11.0.
+
+### Changed
+- **One crate serves every network that has an automation package.** `vasya-channel-linkedin` is now `vasya-channel-automation`; a network is one row in its table. The LinkedIn paths, events and variables stay as they were.
+- For code that uses vasya-server as a library: the cargo feature `linkedin` is now `automation`, and `ServerOptions::linkedin` is the list `ServerOptions::automation`.
+- The account routes of a network that is not configured answer 501 and name the missing variables.
+
 ## [0.21.0] - 2026-12-23
 
 ### Added

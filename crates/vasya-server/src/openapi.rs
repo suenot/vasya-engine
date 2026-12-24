@@ -23,7 +23,8 @@ fn audio_stub_op(summary: &str) -> serde_json::Value {
 }
 
 pub async fn openapi_json() -> Json<serde_json::Value> {
-    let paths = serde_json::json!({
+    #[allow(unused_mut)]
+    let mut paths = serde_json::json!({
         "/api/v1/providers": { "get": op("List providers, enabled state, and capabilities", "providers") },
         "/api/v1/providers/{id}/accounts": { "get": op("List the caller's accounts on an enabled provider", "providers") },
         "/api/v1/providers/{id}/accounts/{acc}/chats": { "get": op("List chats for a provider account; limit and offset are optional", "providers") },
@@ -45,11 +46,6 @@ pub async fn openapi_json() -> Json<serde_json::Value> {
         "/api/v1/email/google/sign-in": { "post": op("Begin 'Sign in with Google' for Gmail: returns {id, url}, open the url in a browser on the computer of the server (embedded mode, human session only)", "email") },
         "/api/v1/email/google/sign-in/{id}": { "get": op("State of a Google sign-in: waiting, done (with account_id and email) or failed (with error) (human session only)", "email") },
         "/api/v1/email/google/callback": { "get": op("Google sends the browser here after the sign-in (public, one-time state)", "email") },
-        "/api/v1/linkedin/accounts": {
-            "get": op("List the LinkedIn accounts of the linkedin-automation service with their status: signing_in, starting, ready, signed_out or error (human session only)", "linkedin"),
-            "post": op("Open a LinkedIn sign-in window on the computer where the service runs, for a new account; answers at once with its id (human session only)", "linkedin") },
-        "/api/v1/linkedin/accounts/{acc}": { "delete": op("Remove the LinkedIn account and its saved session (human session only)", "linkedin") },
-        "/api/v1/linkedin/accounts/{acc}/login": { "post": op("Open the sign-in window again for a signed-out account (human session only)", "linkedin") },
         "/api/v1/whatsapp/accounts": {
             "get": op("List the caller's WhatsApp accounts (import or cloud); never includes secrets (human session only)", "whatsapp"),
             "post": op("Add a WhatsApp account: kind import (chats from export files) or cloud (official Cloud API number, token verified, stored encrypted) (human session only)", "whatsapp") },
@@ -274,6 +270,18 @@ pub async fn openapi_json() -> Json<serde_json::Value> {
             "put": op("Set storage mode — rejected with 400: the server's storage is fixed; the local/remote toggle is desktop-only", "meta")
         },
     });
+
+    #[cfg(feature = "automation")]
+    for network in vasya_channel_automation::NETWORKS {
+        let (id, title, program) = (network.id, network.title, network.program());
+        paths[format!("/api/v1/{id}/accounts")] = serde_json::json!({
+            "get": op(&format!("List the {title} accounts of the {program} service with their status: signing_in, starting, ready, signed_out or error (human session only)"), id),
+            "post": op(&format!("Open a {title} sign-in window on the computer where the service runs, for a new account; answers at once with its id (human session only)"), id) });
+        paths[format!("/api/v1/{id}/accounts/{{acc}}")] = serde_json::json!({
+            "delete": op(&format!("Remove the {title} account and its saved session (human session only)"), id) });
+        paths[format!("/api/v1/{id}/accounts/{{acc}}/login")] = serde_json::json!({
+            "post": op("Open the sign-in window again for a signed-out account (human session only)", id) });
+    }
 
     Json(serde_json::json!({
         "openapi": "3.0.3",

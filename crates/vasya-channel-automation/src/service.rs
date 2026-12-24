@@ -1,4 +1,4 @@
-//! HTTP client of the linkedin-automation service.
+//! HTTP client of an automation service. Every package serves the same API.
 
 use reqwest::{Method, StatusCode, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -6,13 +6,13 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use vasya_channel::ProviderError;
 
-/// A request may first load LinkedIn in the browser.
+use crate::Network;
+
+/// A request may first load the network's page in the browser.
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
-/// Loading, typing and waiting for LinkedIn's confirmation.
+/// Loading, typing and waiting for the network's confirmation.
 const SEND_TIMEOUT: Duration = Duration::from_secs(240);
 const EVENTS_WAIT: u64 = 25;
-const NOT_CONFIRMED: &str =
-    "LinkedIn did not confirm this message. It may have been sent: check the conversation before you send it again";
 
 /// An account as the service knows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,7 +22,7 @@ pub struct AccountInfo {
     /// Empty until the first sign-in has finished.
     #[serde(default)]
     pub name: String,
-    /// The last part of the profile address.
+    /// The name in the profile address.
     #[serde(default)]
     pub handle: String,
     /// "signing_in", "starting", "ready", "signed_out" or "error".
@@ -105,15 +105,16 @@ pub(crate) struct Events {
 
 #[derive(Clone)]
 pub struct HttpService {
+    network: &'static Network,
     base: Url,
     token: String,
     http: reqwest::Client,
 }
 
 impl HttpService {
-    /// `base` is the address of the service, such as `http://127.0.0.1:8793`. Only loopback is
+    /// `base` is the address of the service, such as `http://127.0.0.1:8794`. Only loopback is
     /// accepted: the messages and the token travel unencrypted.
-    pub fn new(base: &str, token: &str) -> Result<Self, String> {
+    pub fn new(network: &'static Network, base: &str, token: &str) -> Result<Self, String> {
         let base = Url::parse(base).map_err(|e| format!("invalid address: {e}"))?;
         if base.scheme() != "http"
             || !matches!(base.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
@@ -126,10 +127,15 @@ impl HttpService {
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self {
+            network,
             base,
             token: token.to_string(),
             http,
         })
+    }
+
+    pub fn network(&self) -> &'static Network {
+        self.network
     }
 
     /// The segments are percent-encoded. Dot segments would change the path, so they are refused.
@@ -175,9 +181,9 @@ impl HttpService {
         let (status, mut value) = self
             .call(method, url, None, READ_TIMEOUT)
             .await
-            .map_err(unreachable)?;
+            .map_err(|e| self.unreachable(e))?;
         if !status.is_success() {
-            return Err(refused(status, &value["error"]));
+            return Err(self.refused(status, &value["error"]));
         }
         let value = if field.is_empty() {
             value
@@ -185,7 +191,7 @@ impl HttpService {
             value[field].take()
         };
         serde_json::from_value(value).map_err(|_| {
-            ProviderError::Upstream("unexpected answer from linkedin-automation".into())
+            ProviderError::Upstream(format!("unexpected answer from {}", self.network.program()))
         })
     }
 
@@ -241,7 +247,7 @@ impl HttpService {
     }
 
     /// Send once and return the message id. Never repeated here: a lost answer does not mean that
-    /// LinkedIn did not get the message.
+    /// the network did not get the message.
     pub(crate) async fn send(
         &self,
         account: &str,
@@ -261,21 +267,21 @@ impl HttpService {
             .await
             .map_err(|e| {
                 if e.is_connect() {
-                    unreachable(e)
+                    self.unreachable(e)
                 } else {
-                    ProviderError::Upstream(NOT_CONFIRMED.into())
+                    self.not_confirmed()
                 }
             })?;
         if value["status"] == "uncertain" {
-            return Err(ProviderError::Upstream(NOT_CONFIRMED.into()));
+            return Err(self.not_confirmed());
         }
         if !status.is_success() {
-            return Err(refused(status, &value["error"]));
+            return Err(self.refused(status, &value["error"]));
         }
         value["message"]["id"]
             .as_str()
             .map(str::to_string)
-            .ok_or_else(|| ProviderError::Upstream(NOT_CONFIRMED.into()))
+            .ok_or_else(|| self.not_confirmed())
     }
 
     /// Wait for new messages after `cursor` (empty at first).
@@ -286,30 +292,36 @@ impl HttpService {
             .append_pair("wait", &EVENTS_WAIT.to_string());
         self.ask(Method::GET, url, "").await
     }
-}
 
-fn unreachable(e: reqwest::Error) -> ProviderError {
-    ProviderError::Upstream(if e.is_timeout() {
-        "linkedin-automation did not answer in time".into()
-    } else {
-        "linkedin-automation is not running".into()
-    })
-}
+    fn not_confirmed(&self) -> ProviderError {
+        ProviderError::Upstream(format!(
+            "{} did not confirm this message. It may have been sent: check the conversation before you send it again",
+            self.network.title
+        ))
+    }
 
-fn refused(status: StatusCode, error: &Value) -> ProviderError {
-    let message: String = error["message"]
-        .as_str()
-        .unwrap_or("linkedin-automation refused the request")
-        .chars()
-        .take(300)
-        .collect();
-    match status {
-        StatusCode::NOT_FOUND => ProviderError::NotFound(message),
-        // Our own token, not the caller's: never a 401 or 403 for the client.
-        StatusCode::UNAUTHORIZED => {
-            ProviderError::Upstream("linkedin-automation rejected the token".into())
+    fn unreachable(&self, e: reqwest::Error) -> ProviderError {
+        let what = if e.is_timeout() {
+            "did not answer in time"
+        } else {
+            "is not running"
+        };
+        ProviderError::Upstream(format!("{} {what}", self.network.program()))
+    }
+
+    fn refused(&self, status: StatusCode, error: &Value) -> ProviderError {
+        let message: String = match error["message"].as_str() {
+            Some(message) => message.chars().take(300).collect(),
+            None => format!("{} refused the request", self.network.program()),
+        };
+        match status {
+            StatusCode::NOT_FOUND => ProviderError::NotFound(message),
+            // Our own token, not the caller's: never a 401 or 403 for the client.
+            StatusCode::UNAUTHORIZED => {
+                ProviderError::Upstream(format!("{} rejected the token", self.network.program()))
+            }
+            s if s.is_client_error() => ProviderError::InvalidInput(message),
+            _ => ProviderError::Upstream(message),
         }
-        s if s.is_client_error() => ProviderError::InvalidInput(message),
-        _ => ProviderError::Upstream(message),
     }
 }

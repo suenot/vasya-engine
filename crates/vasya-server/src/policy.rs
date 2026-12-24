@@ -24,6 +24,15 @@ fn is_mutation(method: &Method) -> bool {
     matches!(*method, Method::POST | Method::PUT | Method::DELETE)
 }
 
+/// Route groups that add and remove the accounts of a messenger.
+fn manages_accounts(segment: &str) -> bool {
+    #[cfg(feature = "automation")]
+    if vasya_channel_automation::network(segment).is_some() {
+        return true;
+    }
+    matches!(segment, "email" | "whatsapp" | "discord")
+}
+
 /// Map an endpoint to the agent scope it requires. Human sessions skip
 /// this entirely (they hold all scopes implicitly).
 ///
@@ -150,12 +159,11 @@ pub async fn agent_policy(
     // Credential management (per-user api_id/api_hash) is human-session-only;
     // agents log in with the resolved credentials but cannot change them.
     // (Note: /telegram/login/* stays agent-allowed via the scope map below.)
-    if segments.as_slice() == ["telegram", "credentials"] || matches!(
-            segments.first(),
-            Some(&"email") | Some(&"whatsapp") | Some(&"discord") | Some(&"linkedin")
-        ) {
+    if segments.as_slice() == ["telegram", "credentials"]
+        || segments.first().is_some_and(|s| manages_accounts(s))
+    {
         return Err(ApiError::Forbidden(
-            "Agent keys cannot manage email, WhatsApp, Discord, LinkedIn or Telegram credentials".into(),
+            "Agent keys cannot manage the accounts or credentials of a messenger".into(),
         ));
     }
 
