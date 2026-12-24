@@ -149,7 +149,7 @@ pub struct Message {
 /// What an attachment is, without its bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaRef {
-    /// image, video, audio, voice, document or sticker.
+    /// image, video, audio, voice, document, sticker or other (a shared post, a meeting).
     pub kind: String,
     #[serde(default)]
     pub mime: Option<String>,
