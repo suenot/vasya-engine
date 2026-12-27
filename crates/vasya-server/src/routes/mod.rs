@@ -43,7 +43,7 @@ pub mod whatsapp;
 pub mod translation;
 
 /// Max raw media upload size.
-const MEDIA_BODY_LIMIT: usize = 128 * 1024 * 1024;
+pub(crate) const MEDIA_BODY_LIMIT: usize = 128 * 1024 * 1024;
 
 /// Ownership check + client lookup used by every account-scoped handler.
 pub(crate) async fn account_client(

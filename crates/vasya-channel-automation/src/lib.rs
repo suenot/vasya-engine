@@ -20,6 +20,8 @@
 pub mod service;
 
 use async_trait::async_trait;
+pub use reqwest::Body;
+use serde_json::Value;
 use service::{HttpService, ServiceMessage};
 use std::{
     sync::{Arc, Mutex, RwLock},
@@ -158,6 +160,31 @@ impl AutomationProvider {
     /// Forget the account: the service closes its browser and deletes its session.
     pub async fn remove(&self, account: &str) -> Result<(), ProviderError> {
         self.service.remove(account).await
+    }
+
+    /// What can be published in this network (kinds of posts, limits, audiences), or null.
+    pub async fn publishing(&self) -> Result<Value, ProviderError> {
+        self.service.publishing().await
+    }
+
+    /// Publish a post: `body` is the multipart form of the service, passed on as it comes, and
+    /// carries its own request id. Answers before the post is out; `post` tells the rest.
+    pub async fn publish(
+        &self,
+        account: &str,
+        content_type: &str,
+        body: Body,
+    ) -> Result<Value, ProviderError> {
+        self.service.publish(account, content_type, body).await
+    }
+
+    /// Newest posts published here, with their states.
+    pub async fn posts(&self, account: &str, limit: usize) -> Result<Value, ProviderError> {
+        self.service.posts(account, limit).await
+    }
+
+    pub async fn post(&self, account: &str, request: &str) -> Result<Value, ProviderError> {
+        self.service.post(account, request).await
     }
 }
 

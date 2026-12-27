@@ -12,6 +12,8 @@ use crate::Network;
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// Loading, typing and waiting for the network's confirmation.
 const SEND_TIMEOUT: Duration = Duration::from_secs(240);
+/// The files of a post come from the owner's browser, perhaps over a slow connection.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(3600);
 const EVENTS_WAIT: u64 = 25;
 
 /// An account as the service knows it.
@@ -284,6 +286,63 @@ impl HttpService {
             .as_str()
             .map(str::to_string)
             .ok_or_else(|| self.not_confirmed())
+    }
+
+    /// What can be published here, or null: a service older than posts does not know the address.
+    pub(crate) async fn publishing(&self) -> Result<Value, ProviderError> {
+        match self
+            .ask(Method::GET, self.url(&["publishing"])?, "publishing")
+            .await
+        {
+            Err(ProviderError::NotFound(_)) => Ok(Value::Null),
+            answer => answer,
+        }
+    }
+
+    /// Hand a post over as it came (multipart with its own request id) and return its state.
+    pub(crate) async fn publish(
+        &self,
+        account: &str,
+        content_type: &str,
+        body: reqwest::Body,
+    ) -> Result<Value, ProviderError> {
+        let response = self
+            .http
+            .post(self.url(&["accounts", account, "posts"])?)
+            .bearer_auth(&self.token)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .timeout(UPLOAD_TIMEOUT)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_connect() {
+                    self.unreachable(e)
+                } else {
+                    ProviderError::Upstream(format!(
+                        "The upload to {} broke off. Look at the state of this post before you publish it again",
+                        self.network.program()
+                    ))
+                }
+            })?;
+        let status = response.status();
+        let value: Value = response.json().await.unwrap_or(Value::Null);
+        if !status.is_success() {
+            return Err(self.refused(status, &value["error"]));
+        }
+        Ok(value)
+    }
+
+    pub(crate) async fn posts(&self, account: &str, limit: usize) -> Result<Value, ProviderError> {
+        let mut url = self.url(&["accounts", account, "posts"])?;
+        url.query_pairs_mut()
+            .append_pair("limit", &limit.to_string());
+        self.ask(Method::GET, url, "posts").await
+    }
+
+    pub(crate) async fn post(&self, account: &str, request: &str) -> Result<Value, ProviderError> {
+        let url = self.url(&["accounts", account, "posts", request])?;
+        self.ask(Method::GET, url, "").await
     }
 
     /// Wait for new messages after `cursor` (empty at first).

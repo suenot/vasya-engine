@@ -105,6 +105,29 @@ async fn answer(
             Json(json!({ "events": [
             { "account": "linkedin-1", "conversation": "2-a==", "message": message("1700000002000.2-o", false, "New") }], "cursor": "r-1", "reset": false })),
         ),
+        "GET /publishing" => (
+            StatusCode::OK,
+            Json(json!({ "publishing": { "kinds": [], "daily_posts": 5 } })),
+        ),
+        "POST /accounts/linkedin-1/posts" => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "request_id": "r-1", "status": "preparing" })),
+        ),
+        "POST /accounts/linkedin-2/posts" => failed(
+            StatusCode::CONFLICT,
+            "ACCOUNT_NOT_READY",
+            "This account is not connected now.",
+        ),
+        "GET /accounts/linkedin-1/posts?limit=3" => (
+            StatusCode::OK,
+            Json(json!({ "posts": [{ "request_id": "r-1", "status": "uncertain" }] })),
+        ),
+        "GET /accounts/linkedin-1/posts/r-1" => (
+            StatusCode::OK,
+            Json(
+                json!({ "request_id": "r-1", "status": "published", "url": "https://example.com/1" }),
+            ),
+        ),
         c if c.contains("/events") => std::future::pending().await,
         _ => failed(
             StatusCode::NOT_FOUND,
@@ -159,7 +182,10 @@ fn a_network_id_fits_a_path_a_variable_and_an_event_name() {
     }
     assert_eq!(network("x").unwrap().setting("URL"), "VASYA_X_URL");
     assert_eq!(linkedin().setting("TOKEN"), "VASYA_LINKEDIN_TOKEN");
-    assert_eq!(network("facebook").unwrap().program(), "facebook-automation");
+    assert_eq!(
+        network("facebook").unwrap().program(),
+        "facebook-automation"
+    );
     assert!(network("telegram").is_none());
 }
 
@@ -354,4 +380,34 @@ async fn a_wrong_token_and_a_stopped_service_are_server_errors() {
     assert!(
         matches!(p.accounts().await, Err(ProviderError::Upstream(m)) if m.contains("not running"))
     );
+}
+
+#[tokio::test]
+async fn a_post_is_handed_over_and_its_state_read_back() {
+    let (p, _) = setup(TOKEN).await;
+    assert_eq!(p.publishing().await.unwrap()["daily_posts"], 5);
+    let form = "multipart/form-data; boundary=b";
+    let post = p.publish("linkedin-1", form, "x".into()).await.unwrap();
+    assert_eq!(post["status"], "preparing");
+    assert_eq!(
+        p.posts("linkedin-1", 3).await.unwrap()[0]["status"],
+        "uncertain"
+    );
+    let post = p.post("linkedin-1", "r-1").await.unwrap();
+    assert_eq!(post["url"], "https://example.com/1");
+
+    let refused = p.publish("linkedin-2", form, "x".into()).await;
+    assert!(matches!(refused, Err(ProviderError::InvalidInput(m)) if m.contains("not connected")));
+    let unknown = p.post("linkedin-1", "r-2").await;
+    assert!(matches!(unknown, Err(ProviderError::NotFound(_))));
+}
+
+#[tokio::test]
+async fn a_service_without_posts_publishes_nothing() {
+    let app = Router::new().route("/accounts", axum::routing::get(|| async { "" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let p = AutomationProvider::new(HttpService::new(linkedin(), &base, TOKEN).unwrap());
+    assert!(p.publishing().await.unwrap().is_null());
 }

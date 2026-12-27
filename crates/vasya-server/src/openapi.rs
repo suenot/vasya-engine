@@ -281,6 +281,13 @@ pub async fn openapi_json() -> Json<serde_json::Value> {
             "delete": op(&format!("Remove the {title} account and its saved session (human session only)"), id) });
         paths[format!("/api/v1/{id}/accounts/{{acc}}/login")] = serde_json::json!({
             "post": op("Open the sign-in window again for a signed-out account (human session only)", id) });
+        paths[format!("/api/v1/{id}/publishing")] = serde_json::json!({
+            "get": op(&format!("What can be published on {title}: {{publishing: {{kinds, max_text, audiences, ai_label, daily_posts}} | null}} (human session only)"), id) });
+        paths[format!("/api/v1/{id}/accounts/{{acc}}/posts")] = serde_json::json!({
+            "get": op(&format!("Posts published on {title} through this service, newest first, with their states (human session only)"), id),
+            "post": op("Publish a post; needs ?public=true. multipart/form-data: first the part 'post' with JSON {request_id, text, audience, ai_generated}, then the files as parts named 'media'. Answers 202 at once; the same request_id is never published twice (human session only)", id) });
+        paths[format!("/api/v1/{id}/accounts/{{acc}}/posts/{{request_id}}")] = serde_json::json!({
+            "get": op("State of one post: preparing, submitting, published, failed or uncertain, with its url or error (human session only)", id) });
     }
 
     Json(serde_json::json!({
