@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-27
+
+### Added
+- **Posts.** `POST /api/v1/{network}/accounts/{acc}/posts?public=true` publishes a text, photos or a video through the network's automation service: X (x-automation 0.3.0), Instagram and TikTok (their services from 0.4.0). `GET /api/v1/{network}/publishing` tells what a network takes, `GET …/posts` and `GET …/posts/{request_id}` tell how a post went and its address. The form is passed on as it comes, so a large video is not held in memory. Nothing is published without `public=true`, the same `request_id` is never published twice, and agent keys cannot publish: only a human session can. Checked against stand-in services; no real post has been made through the server yet. vasya-server 0.18.0.
+
 ## [0.28.0] - 2026-12-24
 
 ### Added

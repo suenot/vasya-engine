@@ -2147,6 +2147,17 @@ mod tests {
                     "/accounts/{account}/conversations/2-a/messages",
                     post(|| async { (StatusCode::BAD_GATEWAY, Json(json!({ "status": "uncertain", "message": null }))) }),
                 )
+                .route("/publishing", get(|| async { Json(json!({ "publishing": { "max_text": 280 } })) }))
+                .route(
+                    "/accounts/{account}/posts",
+                    get(|uri: axum::http::Uri| async move { Json(json!({ "posts": [uri.query()] })) })
+                        // Answers with what it was sent, to show that the form came through whole.
+                        .post(|headers: axum::http::HeaderMap, body: axum::body::Body| async move {
+                            let size = body.collect().await.unwrap().to_bytes().len();
+                            (StatusCode::ACCEPTED, Json(json!({ "status": "preparing", "type": headers["content-type"].to_str().unwrap(), "size": size })))
+                        }),
+                )
+                .route("/accounts/{account}/posts/{request}", get(|| async { Json(json!({ "status": "published", "url": "https://example.com/1" })) }))
                 .route(
                     "/events",
                     get(move |uri: axum::http::Uri| async move {
@@ -2228,6 +2239,9 @@ mod tests {
                     ("POST", format!("/api/v1/{network}/accounts")),
                     ("POST", format!("/api/v1/{network}/accounts/{network}-1/login")),
                     ("DELETE", format!("/api/v1/{network}/accounts/{network}-1")),
+                    ("GET", format!("/api/v1/{network}/publishing")),
+                    ("GET", format!("/api/v1/{network}/accounts/{network}-1/posts")),
+                    ("POST", format!("/api/v1/{network}/accounts/{network}-1/posts?public=true")),
                 ] {
                     assert_eq!(call(&app, agent, method, &path, none.clone()).await.0, StatusCode::FORBIDDEN, "{method} {path}");
                 }
@@ -2260,6 +2274,41 @@ mod tests {
             let (_, list) = call(&app, "tok", "GET", "/api/v1/providers", serde_json::Value::Null).await;
             let public = |id: &str| list.as_array().unwrap().iter().find(|p| p["id"] == id).unwrap()["capabilities"].to_string().contains("public");
             assert!(public("youtube") && !public("x"), "{list}");
+        }
+
+        #[tokio::test]
+        async fn a_post_goes_out_whole_and_only_when_confirmed() {
+            let (_dir, ctx) = context(embedded(), vec![service("x").await]);
+            let app = build_router(ctx);
+            let none = serde_json::Value::Null;
+            let (_, found) = call(&app, "tok", "GET", "/api/v1/x/publishing", none.clone()).await;
+            assert_eq!(found["publishing"]["max_text"], 280);
+
+            // Larger than any body the server reads itself.
+            let size = routes::MEDIA_BODY_LIMIT + 1;
+            let publish = |query: &str, kind: &str, size: usize| {
+                let request = Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/x/accounts/x-1/posts{query}"))
+                    .header("Authorization", "Bearer tok")
+                    .header("content-type", kind)
+                    .body(Body::from(vec![b'a'; size]))
+                    .unwrap();
+                app.clone().oneshot(request)
+            };
+            let form = "multipart/form-data; boundary=b";
+            for (query, kind) in [("", form), ("?public=false", form), ("?public=true", "application/json")] {
+                assert_eq!(publish(query, kind, 1).await.unwrap().status(), StatusCode::BAD_REQUEST, "{query} {kind}");
+            }
+            let res = publish("?public=true", form, size).await.unwrap();
+            assert_eq!(res.status(), StatusCode::ACCEPTED);
+            let answer: serde_json::Value = serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            assert_eq!(answer, json!({ "status": "preparing", "type": form, "size": size }));
+
+            let (_, list) = call(&app, "tok", "GET", "/api/v1/x/accounts/x-1/posts?limit=5", none.clone()).await;
+            assert_eq!(list, json!({ "posts": ["limit=5"] }));
+            let (_, post) = call(&app, "tok", "GET", "/api/v1/x/accounts/x-1/posts/r-1", none).await;
+            assert_eq!(post["url"], "https://example.com/1");
         }
 
         #[tokio::test]
