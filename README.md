@@ -117,7 +117,7 @@ GET    /api/v1/{network}/accounts/{acc}/posts             # posts published here
 GET    /api/v1/{network}/accounts/{acc}/posts/{request_id}  # preparing, submitting, published, failed, uncertain
 ```
 
-A post is `multipart/form-data`: first the part `post` with JSON `{"request_id", "text", "audience", "ai_generated"}`, then the files as parts named `media`. The same `request_id` is never published twice, so after a lost answer read the state of the post and do not send it under a new id. `uncertain` means that the network did not confirm: look at the profile first. Posts work with X (x-automation 0.3.0), Instagram and TikTok (their services from 0.4.0); the other networks answer null. Without `?public=true` nothing is published, and agent keys cannot publish at all.
+A post is `multipart/form-data`: first the part `post` with JSON such as `{"request_id": "post-1", "text": "Hello"}`, then the files as parts named `media`. `audience` (one of the audiences from `/publishing`) and `ai_generated` (true or false) are optional. The same `request_id` is never published twice, so after a lost answer read the state of the post and do not send it under a new id. `uncertain` means that the network did not confirm: look at the profile first. Posts work with X (x-automation 0.3.0), Instagram and TikTok (their services from 0.4.0); the other networks answer null. Without `?public=true` nothing is published, and agent keys cannot publish at all.
 
 - Works only with `AUTH_MODE=embedded`: a service holds one person's accounts and does not know users.
 - Account routes are for a human session; agent keys read and send through the generic routes with their scopes.

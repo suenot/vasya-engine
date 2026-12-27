@@ -2,7 +2,7 @@
 
 use reqwest::{Method, StatusCode, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::time::Duration;
 use vasya_channel::ProviderError;
 
@@ -194,9 +194,11 @@ impl HttpService {
         } else {
             value[field].take()
         };
-        serde_json::from_value(value).map_err(|_| {
-            ProviderError::Upstream(format!("unexpected answer from {}", self.network.program()))
-        })
+        serde_json::from_value(value).map_err(|_| self.unexpected())
+    }
+
+    fn unexpected(&self) -> ProviderError {
+        ProviderError::Upstream(format!("unexpected answer from {}", self.network.program()))
     }
 
     pub(crate) async fn accounts(&self) -> Result<Vec<AccountInfo>, ProviderError> {
@@ -290,12 +292,12 @@ impl HttpService {
 
     /// What can be published here, or null: a service older than posts does not know the address.
     pub(crate) async fn publishing(&self) -> Result<Value, ProviderError> {
-        match self
-            .ask(Method::GET, self.url(&["publishing"])?, "publishing")
-            .await
-        {
+        let url = self.url(&["publishing"])?;
+        match self.ask::<Map<String, Value>>(Method::GET, url, "").await {
             Err(ProviderError::NotFound(_)) => Ok(Value::Null),
-            answer => answer,
+            answer => answer?
+                .remove("publishing")
+                .ok_or_else(|| self.unexpected()),
         }
     }
 
@@ -319,10 +321,7 @@ impl HttpService {
                 if e.is_connect() {
                     self.unreachable(e)
                 } else {
-                    ProviderError::Upstream(format!(
-                        "The upload to {} broke off. Look at the state of this post before you publish it again",
-                        self.network.program()
-                    ))
+                    self.post_unknown()
                 }
             })?;
         let status = response.status();
@@ -330,10 +329,25 @@ impl HttpService {
         if !status.is_success() {
             return Err(self.refused(status, &value["error"]));
         }
+        // The service took the post, but its answer was cut off or is not a state.
+        if !value["status"].is_string() {
+            return Err(self.post_unknown());
+        }
         Ok(value)
     }
 
-    pub(crate) async fn posts(&self, account: &str, limit: usize) -> Result<Value, ProviderError> {
+    fn post_unknown(&self) -> ProviderError {
+        ProviderError::Upstream(format!(
+            "The upload to {} broke off. Look at the state of this post before you publish it again",
+            self.network.program()
+        ))
+    }
+
+    pub(crate) async fn posts(
+        &self,
+        account: &str,
+        limit: usize,
+    ) -> Result<Vec<Value>, ProviderError> {
         let mut url = self.url(&["accounts", account, "posts"])?;
         url.query_pairs_mut()
             .append_pair("limit", &limit.to_string());
@@ -342,7 +356,9 @@ impl HttpService {
 
     pub(crate) async fn post(&self, account: &str, request: &str) -> Result<Value, ProviderError> {
         let url = self.url(&["accounts", account, "posts", request])?;
-        self.ask(Method::GET, url, "").await
+        self.ask::<Map<String, Value>>(Method::GET, url, "")
+            .await
+            .map(Value::Object)
     }
 
     /// Wait for new messages after `cursor` (empty at first).

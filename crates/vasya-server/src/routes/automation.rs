@@ -142,7 +142,10 @@ async fn publish(
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .filter(|v| v.starts_with("multipart/form-data"))
+        .filter(|v| {
+            let media_type = v.split(';').next().unwrap_or_default().trim();
+            media_type.eq_ignore_ascii_case("multipart/form-data")
+        })
         .ok_or_else(|| ApiError::BadRequest("Send the post as multipart/form-data".into()))?;
     let body = Upload::wrap_stream(body.into_data_stream());
     let post = provider

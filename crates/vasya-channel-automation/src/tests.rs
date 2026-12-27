@@ -113,6 +113,10 @@ async fn answer(
             StatusCode::ACCEPTED,
             Json(json!({ "request_id": "r-1", "status": "preparing" })),
         ),
+        // Taken, but the answer says nothing about the post.
+        "POST /accounts/linkedin-3/posts" => (StatusCode::ACCEPTED, Json(Value::Null)),
+        "GET /accounts/linkedin-3/posts/r-1" => (StatusCode::OK, Json(Value::Null)),
+        "GET /accounts/linkedin-3/posts?limit=3" => (StatusCode::OK, Json(Value::Null)),
         "POST /accounts/linkedin-2/posts" => failed(
             StatusCode::CONFLICT,
             "ACCOUNT_NOT_READY",
@@ -398,6 +402,12 @@ async fn a_post_is_handed_over_and_its_state_read_back() {
 
     let refused = p.publish("linkedin-2", form, "x".into()).await;
     assert!(matches!(refused, Err(ProviderError::InvalidInput(m)) if m.contains("not connected")));
+    let cut_off = p.publish("linkedin-3", form, "x".into()).await;
+    assert!(matches!(cut_off, Err(ProviderError::Upstream(m)) if m.contains("Look at the state")));
+    let empty = p.post("linkedin-3", "r-1").await;
+    assert!(matches!(empty, Err(ProviderError::Upstream(_))));
+    let empty = p.posts("linkedin-3", 3).await;
+    assert!(matches!(empty, Err(ProviderError::Upstream(_))));
     let unknown = p.post("linkedin-1", "r-2").await;
     assert!(matches!(unknown, Err(ProviderError::NotFound(_))));
 }

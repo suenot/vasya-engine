@@ -179,7 +179,7 @@ impl AutomationProvider {
     }
 
     /// Newest posts published here, with their states.
-    pub async fn posts(&self, account: &str, limit: usize) -> Result<Value, ProviderError> {
+    pub async fn posts(&self, account: &str, limit: usize) -> Result<Vec<Value>, ProviderError> {
         self.service.posts(account, limit).await
     }
 
